@@ -227,19 +227,122 @@ EXPORT_STAGING_SUFFIX = u".codescribe_export_staging"
 EXPORT_DISCARD_PREFIX = u".codescribe_discard_"
 EXPORT_BACKUP_PREFIX = u".codescribe_backup_"
 
+# Set by begin_export_folder(); used to map staging paths → live export paths.
+_active_export_target = None
+_active_export_staging = None
+
 # Native export_native empty EntryList stubs are ~311 bytes on XS Studio / CODESYS.
 EMPTY_NATIVE_EXPORT_MAX_BYTES = 512
 
 
-def live_export_path_from_staging(path):
+def _export_staging_root_from_env():
+    """Optional directory for export staging (see CODESCRIBE_EXPORT_STAGING_ROOT)."""
+    env = os.environ.get("CODESCRIBE_EXPORT_STAGING_ROOT", "").strip()
+    if not env:
+        return None
+    return ensure_unicode_path(env)
+
+
+def export_staging_folder_for_target(target_folder):
     """
-    Map ``proj.codescribe_export_staging/...`` → ``proj/...``.
+    Writable staging path for an export into ``target_folder``.
+
+    Default: ``<target_folder>.codescribe_export_staging`` beside the project.
+    With ``CODESCRIBE_EXPORT_STAGING_ROOT``: ``<root>/<basename(target)>.codescribe_export_staging``.
+    """
+    target = ensure_unicode_path(target_folder)
+    root = _export_staging_root_from_env()
+    if root:
+        base = os.path.basename(os.path.normpath(target))
+        if not base:
+            base = u"export"
+        return ensure_unicode_path(os.path.join(root, base + EXPORT_STAGING_SUFFIX))
+    return target + EXPORT_STAGING_SUFFIX
+
+
+def export_backup_folder_for_target(target_folder, timestamp=None):
+    """
+    Directory for export backup (full tree or partial PLC Logic subtree).
+
+    Same layout policy as ``export_staging_folder_for_target``: beside the live
+    export folder by default, or under ``CODESCRIBE_EXPORT_STAGING_ROOT`` when set.
+    """
+    target = ensure_unicode_path(target_folder)
+    ts = timestamp or _export_dir_timestamp()
+    label = EXPORT_BACKUP_PREFIX + ts
+    root = _export_staging_root_from_env()
+    if root:
+        base = os.path.basename(os.path.normpath(target))
+        if not base:
+            base = u"export"
+        return ensure_unicode_path(os.path.join(root, base + label))
+    return target + label
+
+
+def _path_is_under(path, root):
+    path = ensure_unicode_path(path)
+    root = ensure_unicode_path(root)
+    path_n = os.path.normcase(os.path.normpath(path))
+    root_n = os.path.normcase(os.path.normpath(root))
+    if path_n == root_n:
+        return True
+    sep = os.sep
+    if not root_n.endswith(sep):
+        root_n = root_n + sep
+    return path_n.startswith(root_n)
+
+
+def _set_active_export_staging(target_folder, staging_folder):
+    global _active_export_target, _active_export_staging
+    _active_export_target = ensure_unicode_path(target_folder)
+    _active_export_staging = ensure_unicode_path(staging_folder)
+
+
+def _clear_active_export_staging():
+    global _active_export_target, _active_export_staging
+    _active_export_target = None
+    _active_export_staging = None
+
+
+def clear_active_export_staging():
+    """Сброс пары staging/live после конвертера (begin_export_folder)."""
+    _clear_active_export_staging()
+
+
+def live_export_path_from_staging(path, target_folder=None):
+    """
+    Map a path under export staging → the same relative path under the live
+    export folder (``target_folder``).
 
     Staging exports start empty; the previous good native XML lives under the
     live export folder. Used to avoid replacing a full Modbus/device dump with
     a hollow EntryList stub when export_native flakes.
+
+    When staging is beside the project (default), stripping ``EXPORT_STAGING_SUFFIX``
+    from the path works. When staging is under ``CODESCRIBE_EXPORT_STAGING_ROOT``,
+    use the active export pairing from ``begin_export_folder()`` or pass
+    ``target_folder`` explicitly.
     """
     path = ensure_unicode_path(path)
+    target = target_folder or _active_export_target
+    staging = _active_export_staging
+    if target is not None and staging is not None and _path_is_under(path, staging):
+        target = ensure_unicode_path(target)
+        staging = ensure_unicode_path(staging)
+        rel = os.path.relpath(path, staging)
+        if rel == u".":
+            return target
+        return ensure_unicode_path(os.path.join(target, rel))
+
+    if target_folder is not None:
+        target = ensure_unicode_path(target_folder)
+        expected_staging = export_staging_folder_for_target(target)
+        if _path_is_under(path, expected_staging):
+            rel = os.path.relpath(path, expected_staging)
+            if rel == u".":
+                return target
+            return ensure_unicode_path(os.path.join(target, rel))
+
     marker = EXPORT_STAGING_SUFFIX
     idx = path.find(marker)
     if idx < 0:
@@ -305,6 +408,39 @@ def _rename_aside_existing_dir(path, label_prefix, allow_rmtree_fallback=True):
         return None
 
 
+def _move_existing_dir_to_aside(path, aside_path, allow_rmtree_fallback=True):
+    """
+    Move an existing directory to ``aside_path`` (rename, or copy+delete cross-volume).
+
+    Unlike ``_rename_aside_existing_dir``, the destination path is explicit (e.g. under
+    ``CODESCRIBE_EXPORT_STAGING_ROOT``).
+    """
+    path = ensure_unicode_path(path)
+    aside_path = ensure_unicode_path(aside_path)
+    if not os.path.exists(path):
+        return None
+    aside_parent = os.path.dirname(aside_path)
+    if aside_parent and (not os.path.isdir(aside_parent)):
+        os.makedirs(aside_parent)
+    try:
+        os.rename(path, aside_path)
+        safe_print(u"Moved aside: " + aside_path)
+        return aside_path
+    except (OSError, IOError) as rename_err:
+        try:
+            safe_print(u"Warning: rename aside failed, attempting copy+delete")
+            shutil.copytree(path, aside_path)
+            _rmtree_retry(path)
+            safe_print(u"Moved aside (copy): " + aside_path)
+            return aside_path
+        except (OSError, IOError):
+            if not allow_rmtree_fallback:
+                raise rename_err
+            safe_print(u"Warning: move aside failed, falling back to rmtree for: " + path)
+            _rmtree_retry(path)
+            return None
+
+
 def begin_export_folder(target_folder):
     """
     Prepare a writable staging directory for export.
@@ -312,11 +448,20 @@ def begin_export_folder(target_folder):
     Export scripts write here first; finalize_export_folder() swaps it into
     target_folder when possible. This avoids losing the whole export when the
     destination folder is locked (Explorer, IDE, git, antivirus, etc.).
+
+    Optional env ``CODESCRIBE_EXPORT_STAGING_ROOT``: staging and discard folders
+    live under that directory instead of next to the project tree.
     """
+    _load_dotenv_if_present()
     target = ensure_unicode_path(target_folder)
-    staging = target + EXPORT_STAGING_SUFFIX
+    staging = export_staging_folder_for_target(target)
+    root = _export_staging_root_from_env()
+    if root:
+        if not os.path.isdir(root):
+            os.makedirs(root)
     _rename_aside_existing_dir(staging, EXPORT_DISCARD_PREFIX)
     os.mkdir(staging)
+    _set_active_export_staging(target, staging)
     return staging
 
 
@@ -364,12 +509,19 @@ def _sync_tree_overwrite(src_root, dst_root):
             _copy_file(os.path.join(root, fn), os.path.join(dst_dir, fn))
 
 
-def _replace_dir_with_staging(live_path, staging_path):
+def _replace_dir_with_staging(
+    live_path, staging_path, export_target=None, backup_root=None
+):
     """
     Replace one live directory with a staging directory (rename-aside, then rename).
 
     If the live folder is locked, fall back to file sync overwrite (same as
     finalize_export_folder): new/changed files are copied; vanished files may remain.
+
+    When ``backup_root`` and ``export_target`` are set (PLC Logic finalize), the
+    previous live tree is moved under ``backup_root`` preserving relative paths
+    from ``export_target`` — not renamed beside the live folder as
+    ``application.codescribe_backup_*``.
     """
     live_path = ensure_unicode_path(live_path)
     staging_path = ensure_unicode_path(staging_path)
@@ -380,9 +532,18 @@ def _replace_dir_with_staging(live_path, staging_path):
         os.makedirs(parent)
     if os.path.exists(live_path):
         try:
-            _rename_aside_existing_dir(
-                live_path, EXPORT_BACKUP_PREFIX, allow_rmtree_fallback=False
-            )
+            if backup_root is not None and export_target is not None:
+                export_target = ensure_unicode_path(export_target)
+                backup_root = ensure_unicode_path(backup_root)
+                rel = os.path.relpath(live_path, export_target)
+                aside = ensure_unicode_path(os.path.join(backup_root, rel))
+                _move_existing_dir_to_aside(
+                    live_path, aside, allow_rmtree_fallback=False
+                )
+            else:
+                _rename_aside_existing_dir(
+                    live_path, EXPORT_BACKUP_PREFIX, allow_rmtree_fallback=False
+                )
         except (OSError, IOError) as e:
             try:
                 safe_print(u"Warning: folder locked, attempting file sync overwrite")
@@ -420,64 +581,91 @@ def finalize_export_named_subfolders(target_folder, staging_folder, subfolder_na
     target = ensure_unicode_path(target_folder)
     staging = ensure_unicode_path(staging_folder)
     subfolder_name = _to_unicode_path(subfolder_name)
-    if not os.path.isdir(staging):
-        raise ValueError(u"Staging export folder does not exist: " + staging)
-    if not os.path.isdir(target):
-        os.makedirs(target)
+    try:
+        if not os.path.isdir(staging):
+            raise ValueError(u"Staging export folder does not exist: " + staging)
+        if not os.path.isdir(target):
+            os.makedirs(target)
 
-    replaced = []
-    for device_name in os.listdir(staging):
-        staging_device = ensure_unicode_path(os.path.join(staging, device_name))
-        if not os.path.isdir(staging_device):
-            continue
-        staging_sub = ensure_unicode_path(os.path.join(staging_device, subfolder_name))
-        if not os.path.isdir(staging_sub):
-            continue
-        live_sub = ensure_unicode_path(
-            os.path.join(target, device_name, subfolder_name)
-        )
-        _replace_dir_with_staging(live_sub, staging_sub)
-        replaced.append(live_sub)
+        replaced = []
+        backup_ts = _export_dir_timestamp()
+        backup_root = None
+        for device_name in os.listdir(staging):
+            staging_device = ensure_unicode_path(os.path.join(staging, device_name))
+            if not os.path.isdir(staging_device):
+                continue
+            staging_sub = ensure_unicode_path(
+                os.path.join(staging_device, subfolder_name)
+            )
+            if not os.path.isdir(staging_sub):
+                continue
+            live_sub = ensure_unicode_path(
+                os.path.join(target, device_name, subfolder_name)
+            )
+            if os.path.exists(live_sub):
+                if backup_root is None:
+                    backup_root = export_backup_folder_for_target(target, backup_ts)
+            _replace_dir_with_staging(
+                live_sub,
+                staging_sub,
+                export_target=target,
+                backup_root=backup_root,
+            )
+            replaced.append(live_sub)
 
-    _rename_aside_existing_dir(staging, EXPORT_DISCARD_PREFIX)
-    return replaced
+        _rename_aside_existing_dir(staging, EXPORT_DISCARD_PREFIX)
+        return replaced
+    finally:
+        pass
 
 
 def finalize_export_folder(target_folder, staging_folder):
     """Move a finished staging export into the target folder."""
     target = ensure_unicode_path(target_folder)
     staging = ensure_unicode_path(staging_folder)
-    if not os.path.isdir(staging):
-        raise ValueError(u"Staging export folder does not exist: " + staging)
-    if os.path.exists(target):
-        try:
-            _rename_aside_existing_dir(
-                target, EXPORT_BACKUP_PREFIX, allow_rmtree_fallback=False
-            )
-        except (OSError, IOError) as e:
-            # Target folder is likely locked. Fallback: sync files into it.
+    try:
+        if not os.path.isdir(staging):
+            raise ValueError(u"Staging export folder does not exist: " + staging)
+        if os.path.exists(target):
             try:
-                safe_print(u"Warning: target locked, attempting file sync overwrite")
+                staging_root = _export_staging_root_from_env()
+                if staging_root:
+                    backup_path = export_backup_folder_for_target(target)
+                    _move_existing_dir_to_aside(
+                        target, backup_path, allow_rmtree_fallback=False
+                    )
+                else:
+                    _rename_aside_existing_dir(
+                        target, EXPORT_BACKUP_PREFIX, allow_rmtree_fallback=False
+                    )
+            except (OSError, IOError) as e:
+                # Target folder is likely locked. Fallback: sync files into it.
+                try:
+                    safe_print(u"Warning: target locked, attempting file sync overwrite")
+                    _sync_tree_overwrite(staging, target)
+                    safe_print(u"Export synced into locked target: " + target)
+                    return
+                except Exception:
+                    raise ExportFolderLockedError(
+                        _export_locked_message(target, staging, e)
+                    )
+
+        try:
+            os.rename(staging, target)
+            return
+        except (OSError, IOError) as e:
+            # Rename denied can still allow file writes (Explorer open, indexers, etc.)
+            try:
+                safe_print(u"Warning: rename failed, attempting file sync overwrite")
+                if not os.path.exists(target):
+                    os.makedirs(target)
                 _sync_tree_overwrite(staging, target)
-                safe_print(u"Export synced into locked target: " + target)
+                safe_print(u"Export synced into target: " + target)
                 return
             except Exception:
                 raise ExportFolderLockedError(_export_locked_message(target, staging, e))
-
-    try:
-        os.rename(staging, target)
-        return
-    except (OSError, IOError) as e:
-        # Rename denied can still allow file writes (Explorer open, indexers, etc.)
-        try:
-            safe_print(u"Warning: rename failed, attempting file sync overwrite")
-            if not os.path.exists(target):
-                os.makedirs(target)
-            _sync_tree_overwrite(staging, target)
-            safe_print(u"Export synced into target: " + target)
-            return
-        except Exception:
-            raise ExportFolderLockedError(_export_locked_message(target, staging, e))
+    finally:
+        pass
 
 
 def _codescribe_repo_roots():
@@ -498,6 +686,93 @@ def _codescribe_repo_roots():
     except Exception:
         pass
     return roots
+
+
+def _strip_dotenv_value(val):
+    val = val.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in (u'"', u"'"):
+        return val[1:-1]
+    return val
+
+
+def _dotenv_env_key(key):
+    key = key.strip()
+    if not key:
+        return None
+    if isinstance(key, unicode):
+        try:
+            key = key.encode("ascii")
+        except UnicodeEncodeError:
+            return None
+    return key
+
+
+def _dotenv_env_value(val):
+    if isinstance(val, unicode):
+        return val.encode("utf-8")
+    return val
+
+
+def _apply_dotenv_line(line):
+    stripped = line.strip()
+    if not stripped or stripped.startswith(u"#"):
+        return
+    if u"=" not in line:
+        return
+    key_part, _, val_part = line.partition(u"=")
+    env_key = _dotenv_env_key(key_part)
+    if env_key is None:
+        return
+    if env_key in os.environ:
+        return
+    val = _strip_dotenv_value(val_part)
+    os.environ[env_key] = _dotenv_env_value(val)
+
+
+def _load_dotenv_file(path):
+    path = _to_unicode_path(path)
+    if not os.path.isfile(path):
+        return
+    try:
+        with io.open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                _apply_dotenv_line(line.rstrip(u"\r\n"))
+    except Exception:
+        pass
+
+
+def _dotenv_candidate_paths():
+    paths = []
+    seen = set()
+    explicit = os.environ.get("CODESCRIBE_DOTENV", "").strip()
+    if explicit:
+        p = _to_unicode_path(explicit)
+        if p not in seen:
+            seen.add(p)
+            paths.append(p)
+    for root in _codescribe_repo_roots():
+        p = os.path.join(_to_unicode_path(root), u".env")
+        if p not in seen:
+            seen.add(p)
+            paths.append(p)
+    return paths
+
+
+def _load_dotenv_if_present():
+    """
+    Load KEY=VALUE pairs from .env into os.environ.
+
+    Windows / process env wins: existing keys are never overwritten.
+    Reload-safe: call again after editing .env (e.g. each export/import).
+    Search order: CODESCRIBE_DOTENV, then .env in each codescribe repo root
+    (abspath and realpath when installed via symlink).
+    """
+    for path in _dotenv_candidate_paths():
+        if os.path.isfile(path):
+            _load_dotenv_file(path)
+
+
+_load_dotenv_if_present()
 
 
 def _read_converter_path_file(repo_root):
@@ -726,11 +1001,11 @@ def _converter_sidecar_dir():
     return _ensure_dir(os.path.join(windir, "Temp", "codescribe"))
 
 
-def _write_converter_input_path_file(folder_path):
+def _write_converter_sidecar_path(path_value):
     """
-    Записывает unicode-путь экспорта в UTF-8 sidecar-файл в ASCII-каталоге.
+    Записывает unicode-путь в UTF-8 sidecar-файл в ASCII-каталоге (без BOM).
     """
-    folder_path = ensure_unicode_path(folder_path)
+    path_value = ensure_unicode_path(path_value)
     sidecar_dir = _converter_sidecar_dir()
     base = os.path.join(
         sidecar_dir,
@@ -741,9 +1016,67 @@ def _write_converter_input_path_file(folder_path):
         if os.path.exists(path):
             continue
         with io.open(path, "w", encoding="utf-8") as f:
-            f.write(folder_path)
+            f.write(path_value)
         return path
     raise IOError(errno.EEXIST, "No usable temporary filename found")
+
+
+def _write_converter_input_path_file(folder_path):
+    """Sidecar with live export folder for ``--input-path-file``."""
+    return _write_converter_sidecar_path(folder_path)
+
+
+def _path_looks_like_export_staging(path, live_root=None):
+    path = ensure_unicode_path(path)
+    if EXPORT_STAGING_SUFFIX in path:
+        return True
+    if EXPORT_DISCARD_PREFIX in path:
+        return True
+    staging = _active_export_staging
+    if staging is not None and _path_is_under(path, staging):
+        return True
+    root = live_root if live_root is not None else _active_export_target
+    if root is not None:
+        expected = export_staging_folder_for_target(root)
+        if _path_is_under(path, expected):
+            return True
+    return False
+
+
+def _resolve_converter_export_folder(xml_root_folder, target_folder=None):
+    """
+    Live absolute folder for XML->ST ``--inplace`` (never staging/discarded tree).
+    """
+    xml_root_folder = ensure_unicode_path(xml_root_folder)
+    live_root = target_folder if target_folder is not None else _active_export_target
+    if live_root is not None:
+        live_root = ensure_unicode_path(live_root)
+
+    folder = live_export_path_from_staging(xml_root_folder, target_folder=live_root)
+    if live_root is not None:
+        folder = live_export_path_from_staging(folder, target_folder=live_root)
+
+    if live_root is not None and _path_is_under(xml_root_folder, live_root):
+        if os.path.isdir(xml_root_folder) and not _path_looks_like_export_staging(
+            xml_root_folder, live_root=live_root
+        ):
+            folder = xml_root_folder
+
+    folder = ensure_unicode_path(os.path.normpath(os.path.abspath(folder)))
+
+    if os.path.isdir(folder):
+        return folder
+
+    if live_root is not None and _path_is_under(xml_root_folder, live_root):
+        candidate = ensure_unicode_path(
+            os.path.normpath(os.path.abspath(xml_root_folder))
+        )
+        if os.path.isdir(candidate) and not _path_looks_like_export_staging(
+            candidate, live_root=live_root
+        ):
+            return candidate
+
+    return folder
 
 
 def _env_truthy(name):
@@ -768,18 +1101,34 @@ def _converter_extra_args():
     return extra
 
 
-def _converter_command_candidates(script_path, input_path_file, launcher_cmd=None, extra_args=None):
+def _converter_command_candidates(
+    script_path,
+    input_path_file,
+    launcher_cmd=None,
+    extra_args=None,
+    log_file_path=None,
+    log_path_sidecar=None,
+):
     if extra_args is None:
         extra_args = []
     if script_path is None:
         if launcher_cmd is not None:
-            yield [launcher_cmd, input_path_file], "cmd"
+            cmd = [launcher_cmd, input_path_file]
+            if log_path_sidecar:
+                cmd.append(log_path_sidecar)
+            elif log_file_path:
+                cmd.append(log_file_path)
+            yield cmd, "cmd"
         return
 
     tail = (
         [script_path, "--input-path-file", input_path_file, "--inplace", "--dst-suffix", ".xml.st"]
         + list(extra_args)
     )
+    if log_path_sidecar:
+        tail = tail + [u"--log-path-file", ensure_unicode_path(log_path_sidecar)]
+    elif log_file_path:
+        tail = tail + [u"--log-file", ensure_unicode_path(log_file_path)]
     prefixes = []
     for exe in _discover_python3_executables():
         exe_l = exe.lower()
@@ -798,7 +1147,12 @@ def _converter_command_candidates(script_path, input_path_file, launcher_cmd=Non
         yield prefix + tail, "exe"
 
     if launcher_cmd is not None:
-        yield [launcher_cmd, input_path_file], "cmd"
+        cmd = [launcher_cmd, input_path_file]
+        if log_path_sidecar:
+            cmd.append(log_path_sidecar)
+        elif log_file_path:
+            cmd.append(log_file_path)
+        yield cmd, "cmd"
 
 
 def _converter_output_log_path(xml_root_folder):
@@ -860,7 +1214,7 @@ def _should_skip_ld_cfc_in_converter():
     return found
 
 
-def _write_manual_converter_launcher(xml_root_folder, script_path):
+def _write_manual_converter_launcher(xml_root_folder, script_path, log_file_path=None):
     """
     Создаёт RUN_XML_CONVERTER.cmd в папке экспорта — запускать вручную вне IDE.
     """
@@ -871,6 +1225,9 @@ def _write_manual_converter_launcher(xml_root_folder, script_path):
 
     bat_path = os.path.join(xml_root_folder, u"RUN_XML_CONVERTER.cmd")
     script_path = ensure_unicode_path(script_path)
+    log_arg = u""
+    if log_file_path:
+        log_arg = u' --log-file "' + ensure_unicode_path(log_file_path) + u'"'
     lines = [
         u"@echo off",
         u"setlocal",
@@ -882,10 +1239,10 @@ def _write_manual_converter_launcher(xml_root_folder, script_path):
         lines.extend(
             [
                 u'if exist "%WINDIR%\\py.exe" (',
-                u'  "%WINDIR%\\py.exe" -3 "' + script_path + u'" --input-path-file "%PF%" --inplace --dst-suffix .xml.st',
+                u'  "%WINDIR%\\py.exe" -3 "' + script_path + u'" --input-path-file "%PF%" --inplace --dst-suffix .xml.st' + log_arg,
                 u"  goto :done",
                 u")",
-                u'python "' + script_path + u'" --input-path-file "%PF%" --inplace --dst-suffix .xml.st',
+                u'python "' + script_path + u'" --input-path-file "%PF%" --inplace --dst-suffix .xml.st' + log_arg,
                 u":done",
             ]
         )
@@ -897,8 +1254,9 @@ def _write_manual_converter_launcher(xml_root_folder, script_path):
     return bat_path
 
 
-def _verify_converter_output(xml_root_folder):
-    log_path = _converter_output_log_path(xml_root_folder)
+def _verify_converter_output(xml_root_folder, log_root_folder=None):
+    log_dir = log_root_folder if log_root_folder is not None else xml_root_folder
+    log_path = _converter_output_log_path(log_dir)
     if not os.path.isfile(log_path):
         return False, u"missing .codesys-export-converter.log (converter did not run)"
 
@@ -906,7 +1264,8 @@ def _verify_converter_output(xml_root_folder):
     try:
         for dp, _, files in os.walk(xml_root_folder):
             for fn in files:
-                if fn.lower().endswith(u".xml.st"):
+                name = fn if isinstance(fn, unicode) else _to_unicode_path(fn)
+                if name.lower().endswith(u".xml.st"):
                     xml_st_count += 1
     except Exception as e:
         return False, u"walk failed: " + unicode(e)
@@ -916,14 +1275,33 @@ def _verify_converter_output(xml_root_folder):
     return True, u"xml.st count: " + unicode(xml_st_count)
 
 
-def try_run_codesys_export_converter(xml_root_folder):
+def try_run_codesys_export_converter(xml_root_folder, target_folder=None):
     """
     Пытается запустить внешний конвертер XML->ST (Python 3) по папке экспорта.
     Если репозиторий конвертера не подключён/не найден — ничего не делает.
+
+    ``xml_root_folder`` — каталог с XML для конвертера (весь экспорт или
+    например ``Device\\application``).
+
+    ``target_folder`` — live export root (``get_src_folder``): сюда пишется
+    ``.codescribe-converter.log``; также нужен для маппинга staging → live при
+    ``CODESCRIBE_EXPORT_STAGING_ROOT``.
     """
     xml_root_folder = ensure_unicode_path(xml_root_folder)
+    convert_folder = _resolve_converter_export_folder(
+        xml_root_folder, target_folder=target_folder
+    )
+
+    live_root = target_folder if target_folder is not None else _active_export_target
+    if live_root is not None:
+        log_folder = live_export_path_from_staging(
+            ensure_unicode_path(live_root), target_folder=live_root
+        )
+    else:
+        log_folder = convert_folder
+    converter_output_log = _converter_output_log_path(log_folder)
     try:
-        with io.open(_converter_diag_log_path(xml_root_folder), "w", encoding="utf-8") as f:
+        with io.open(_converter_diag_log_path(log_folder), "w", encoding="utf-8") as f:
             f.write(u"codescribe XML converter log\n")
     except Exception:
         pass
@@ -935,81 +1313,112 @@ def try_run_codesys_export_converter(xml_root_folder):
     if skip_external:
         msg = u"Info: external XML converter skipped — " + skip_reason
         safe_print(msg)
-        _converter_diag_log(xml_root_folder, msg)
+        _converter_diag_log(log_folder, msg)
         if script_path is not None:
-            bat = _write_manual_converter_launcher(xml_root_folder, script_path)
+            bat = _write_manual_converter_launcher(
+                convert_folder, script_path, log_file_path=converter_output_log
+            )
             hint = u"Run manually outside XS Studio: " + bat
             safe_print(hint)
-            _converter_diag_log(xml_root_folder, hint)
+            _converter_diag_log(log_folder, hint)
         return
 
     if script_path is None and launcher_cmd is None:
         msg = u"Info: codesys-export-converter not connected; skipping extra XML processing"
         safe_print(msg)
-        _converter_diag_log(xml_root_folder, msg)
-        _converter_diag_log(xml_root_folder, u"repo roots: " + u", ".join(_codescribe_repo_roots()))
+        _converter_diag_log(log_folder, msg)
+        _converter_diag_log(log_folder, u"repo roots: " + u", ".join(_codescribe_repo_roots()))
         return
 
-    _converter_diag_log(xml_root_folder, u"export folder: " + xml_root_folder)
+    _converter_diag_log(log_folder, u"export folder: " + convert_folder)
+    _converter_diag_log(log_folder, u"converter output log: " + converter_output_log)
+    if log_folder != convert_folder:
+        _converter_diag_log(log_folder, u"requested path: " + xml_root_folder)
+    if not os.path.isdir(convert_folder):
+        msg = u"ERROR: converter input folder missing: " + convert_folder
+        safe_print(u"Warning: " + msg)
+        _converter_diag_log(log_folder, msg)
+        return
     if script_path is not None:
-        _converter_diag_log(xml_root_folder, u"converter script: " + script_path)
+        _converter_diag_log(log_folder, u"converter script: " + script_path)
     if launcher_cmd is not None:
-        _converter_diag_log(xml_root_folder, u"launcher cmd: " + launcher_cmd)
+        _converter_diag_log(log_folder, u"launcher cmd: " + launcher_cmd)
 
     input_path_file = None
+    log_path_sidecar = None
     converter_extra = _converter_extra_args()
     if converter_extra:
         _converter_diag_log(
-            xml_root_folder,
+            log_folder,
             u"converter args: " + u" ".join(converter_extra),
         )
     try:
         try:
-            input_path_file = _write_converter_input_path_file(xml_root_folder)
+            input_path_file = _write_converter_input_path_file(convert_folder)
+            _converter_diag_log(
+                log_folder, u"converter input path: " + convert_folder
+            )
         except (OSError, IOError) as e:
             err = unicode(e)
             safe_print(u"Warning: could not create converter input path file: " + err)
-            _converter_diag_log(xml_root_folder, u"ERROR: " + err)
+            _converter_diag_log(log_folder, u"ERROR: " + err)
             return
-        _converter_diag_log(xml_root_folder, u"input path file: " + ensure_unicode_path(input_path_file))
+        _converter_diag_log(log_folder, u"input path file: " + ensure_unicode_path(input_path_file))
+
+        if converter_output_log and not _is_ascii_path(converter_output_log):
+            try:
+                log_path_sidecar = _write_converter_sidecar_path(converter_output_log)
+            except (OSError, IOError) as e:
+                err = unicode(e)
+                safe_print(u"Warning: could not create converter log path sidecar: " + err)
+                _converter_diag_log(log_folder, u"ERROR: log sidecar: " + err)
 
         for cmd, launch_mode in _converter_command_candidates(
-            script_path, input_path_file, launcher_cmd, converter_extra
+            script_path,
+            input_path_file,
+            launcher_cmd,
+            converter_extra,
+            log_file_path=converter_output_log if not log_path_sidecar else None,
+            log_path_sidecar=log_path_sidecar,
         ):
             try:
                 cmd_line = u" ".join([unicode(c) for c in cmd])
                 safe_print(u"Running extra XML converter: " + cmd_line)
-                _converter_diag_log(xml_root_folder, u"RUN: " + cmd_line)
+                _converter_diag_log(log_folder, u"RUN: " + cmd_line)
                 if launch_mode == "cmd":
                     rc = _run_external_command(cmd, via_cmd=True)
                 else:
                     rc = _run_external_command(cmd, use_shell=False)
                     if rc != 0:
-                        _converter_diag_log(xml_root_folder, u"retry via shell")
+                        _converter_diag_log(log_folder, u"retry via shell")
                         rc = _run_external_command(cmd, use_shell=True)
-                _converter_diag_log(xml_root_folder, u"exit code: " + unicode(rc))
+                _converter_diag_log(log_folder, u"exit code: " + unicode(rc))
                 if rc != 0:
                     safe_print(u"Warning: converter returned non-zero code: " + unicode(rc))
                     continue
-                ok, detail = _verify_converter_output(xml_root_folder)
-                _converter_diag_log(xml_root_folder, detail)
+                ok, detail = _verify_converter_output(
+                    convert_folder, log_root_folder=log_folder
+                )
+                _converter_diag_log(log_folder, detail)
                 if ok:
                     safe_print(u"Extra XML conversion done (" + detail + u")")
-                    _converter_diag_log(xml_root_folder, u"OK")
+                    _converter_diag_log(log_folder, u"OK")
                     return
                 safe_print(u"Warning: converter reported success but " + detail)
-                _converter_diag_log(xml_root_folder, u"VERIFY FAILED: " + detail)
+                _converter_diag_log(log_folder, u"VERIFY FAILED: " + detail)
             except Exception as e:
                 try:
                     err = unicode(e)
                 except Exception:
                     err = u"unknown error"
                 safe_print(u"Warning: failed to run converter: " + err)
-                _converter_diag_log(xml_root_folder, u"ERROR: " + err)
+                _converter_diag_log(log_folder, u"ERROR: " + err)
     finally:
-        if input_path_file:
+        for sidecar in (input_path_file, log_path_sidecar):
+            if not sidecar:
+                continue
             try:
-                os.remove(input_path_file)
+                os.remove(sidecar)
             except Exception:
                 pass
 
@@ -1017,4 +1426,4 @@ def try_run_codesys_export_converter(xml_root_folder):
         u"Warning: could not run codesys-export-converter. "
         u"See .codescribe-converter.log in the export folder."
     )
-    _converter_diag_log(xml_root_folder, u"FAILED: all launch attempts exhausted")
+    _converter_diag_log(log_folder, u"FAILED: all launch attempts exhausted")

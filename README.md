@@ -77,11 +77,17 @@ Use **Export To Files** / **Import From Files** for a full sync including fieldb
 
 `Export To Files` writes into a staging folder next to the project (`<project_name>.codescribe_export_staging`), then replaces `<project_name>/`. If the target folder is open in Explorer, another IDE, git, or antivirus, replacement may fail — the export is still complete in the staging folder and the script prints its path. Close the lock, then re-run export or rename the staging folder manually.
 
+To keep staging (and `.codescribe_discard_*` / leftover staging renames) **outside** the git/Cursor project tree, set `CODESCRIBE_EXPORT_STAGING_ROOT` (Windows user env or `.env` in the codescribe repo root — see below) to a writable directory, e.g. `C:\Temp\codescribe_staging`. Staging then uses `<root>\<project_folder_name>.codescribe_export_staging`. Unset the variable to restore the default (staging beside the export folder). Changes in `.env` apply on the next export/import without restarting CODESYS; Windows user/system env still requires a restart after you change it outside the IDE.
+
+### `.env` (recommended)
+
+Copy `.env.example` to `.env` in the **codescribe repo root** (same folder as `config.json`, parent of `src/`). After `install.bat`, that file is the same path as `<IDE install>\Script Commands\codescribe\.env` when the installer symlink is used. You can also set Windows env `CODESCRIBE_DOTENV` to point at another file. Script Commands reload `.env` at each export (`begin_export_folder`) and full/changed import; keys already present in the process environment (Windows) are not overridden. Re-run `install.bat` to copy a new repo `.env` into the install tree only if `codescribe\.env` there does not exist yet (existing install `.env` is kept).
+
 ## Out of memory in CodeSYS
 
 Large exports no longer delete hundreds of files up front (`rmtree`); old folders are **renamed aside** (`.codescribe_discard_*`, `.codescribe_backup_*`) and can be removed later in Explorer.
 
-If `System.OutOfMemoryException` persists: close other projects, restart CodeSYS, set user env `CODESCRIBE_SKIP_XML_CONVERTER=1` and run `codesys_export_to_st.py` manually in a shell after export. The export log prints each object name (`Device:`, `Exporting:`) so you can see where it stopped.
+If `System.OutOfMemoryException` persists: close other projects, restart CodeSYS, set `CODESCRIBE_SKIP_XML_CONVERTER=1` in `.env` or user env and run `codesys_export_to_st.py` manually in a shell after export. The export log prints each object name (`Device:`, `Exporting:`) so you can see where it stopped.
 
 ### XS Studio / XML converter
 
@@ -111,7 +117,7 @@ CODESCRIBE has been tested only on CODESYS V3.5 SP11, using the project structur
 
 Using the install script requires Python 3 to be installed on your system (https://www.python.org/downloads/).
 
-Once the repo is cloned, run `install.bat` as administrator. This will in turn run `install.py`.
+Once the repo is cloned, copy `.env.example` to `.env` and edit values if needed, then run `install.bat` as administrator. This will in turn run `install.py` (symlink to repo and optional first-time copy of `.env`).
 
 Once installed, proceed to [Adding the Script Toolbar to CODESYS](#adding-the-script-toolbar-to-codesys).
 

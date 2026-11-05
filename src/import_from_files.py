@@ -173,6 +173,7 @@ def import_plc_logic_from_files(project):
 
 
 def import_from_files(project):
+    _load_dotenv_if_present()
     # Keep unicode paths end-to-end (Windows Python 2.7; never utf-8 bytes).
     src_folder = ensure_unicode_path(get_src_folder(project))
     safe_print(u"Reading from: " + src_folder)

@@ -69,8 +69,9 @@ try:
     )
     gc.collect()
     for app_folder in live_app_folders:
-        try_run_codesys_export_converter(app_folder)
+        try_run_codesys_export_converter(app_folder, target_folder=src_folder)
         safe_print(u"  " + app_folder)
+    clear_active_export_staging()
     safe_print(u"PLC Logic export folder: " + src_folder)
 except ExportFolderLockedError:
     raise

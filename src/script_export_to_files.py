@@ -79,7 +79,8 @@ try:
     finalize_export_folder(src_folder, staging_folder)
     # Single GC after all native exports (not after every object).
     gc.collect()
-    try_run_codesys_export_converter(src_folder)
+    try_run_codesys_export_converter(src_folder, target_folder=src_folder)
+    clear_active_export_staging()
     safe_print("Export folder: " + src_folder)
 except ExportFolderLockedError:
     raise

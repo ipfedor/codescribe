@@ -184,6 +184,21 @@ def copy_config_json(repo_config: Path, config_destination: Path):
     print_ok(f"SUCCESS: config written to {config_destination}")
 
 
+def copy_dotenv_if_present(repo_path: Path, script_path: Path) -> None:
+    src = repo_path / ".env"
+    if not src.is_file():
+        return
+    dest = script_path / "codescribe" / ".env"
+    if dest.exists():
+        print_ok(f"Keeping existing .env at {dest} (not overwriting)")
+        return
+    try:
+        shutil.copy2(src, dest)
+        print_ok(f"Copied .env to {dest}")
+    except Exception as e:
+        print_warning(f"WARNING: could not copy .env: {e}")
+
+
 def symlink_install_repo_folder(repo: Path, destination: Path):
     symlink_folder = destination / "codescribe"
     kdll = ctypes.windll.LoadLibrary("kernel32.dll")
@@ -210,6 +225,7 @@ if __name__ == "__main__":
 
         symlink_install_repo_folder(repo_path, script_path)
         copy_config_json(repo_config_json, config_json_destination)
+        copy_dotenv_if_present(repo_path, script_path)
     except PermissionError:
         print_fail(f"Permission error! Are you running as administrator?")
         exit(0)

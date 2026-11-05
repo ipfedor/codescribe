@@ -141,7 +141,8 @@ try:
     # Важно: запускать после того, как все XML уже записаны на диск.
     finalize_export_folder(src_folder, staging_folder)
     gc.collect()
-    try_run_codesys_export_converter(src_folder)
+    try_run_codesys_export_converter(src_folder, target_folder=src_folder)
+    clear_active_export_staging()
     safe_print(u"Export folder: " + src_folder)
     safe_print("Done!")
 except ExportFolderLockedError:
