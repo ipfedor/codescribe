@@ -85,6 +85,56 @@ def _looks_like_codesys_oem(name: str) -> bool:
     return any(marker in upper for marker in markers)
 
 
+def _iter_fixed_drive_roots() -> list[Path]:
+    """Windows fixed/removable drive roots: C:/, D:/, G:/, …"""
+    roots: list[Path] = []
+    for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+        root = Path(f"{letter}:/")
+        try:
+            if root.is_dir():
+                roots.append(root)
+        except OSError:
+            continue
+    return roots
+
+
+def _is_project_tree_not_ide(path: Path) -> bool:
+    """Skip folders like G:/CodesysProject that match the name heuristic but are not IDEs."""
+    name = path.name.upper()
+    if name in ("CODESYSPROJECT", "CODESYS PROJECT"):
+        return True
+    if "PROJECT" in name and not (path / "CODESYS").is_dir() and not (
+        path / "Common"
+    ).is_dir():
+        return True
+    return False
+
+
+def _ide_exe_present(codesys_root: Path) -> bool:
+    common = codesys_root / "Common"
+    if not common.is_dir():
+        return False
+    for exe_name in (
+        "CODESYS.exe",
+        "XS Studio.exe",
+        "xS Studio.exe",
+        "XCP Studio.exe",
+    ):
+        if (common / exe_name).is_file():
+            return True
+    # Any *Studio.exe / CODESYS*.exe under Common
+    try:
+        for child in common.iterdir():
+            n = child.name.upper()
+            if child.is_file() and n.endswith(".EXE") and (
+                "CODESYS" in n or "STUDIO" in n
+            ):
+                return True
+    except OSError:
+        return False
+    return False
+
+
 def find_codesys_install_paths() -> list[Path]:
     roots: list[Path] = []
     seen: set[str] = set()
@@ -93,16 +143,25 @@ def find_codesys_install_paths() -> list[Path]:
         key = str(path).lower()
         if key in seen:
             return
-        if path.is_dir():
-            seen.add(key)
-            roots.append(path)
+        if not path.is_dir():
+            return
+        if _is_project_tree_not_ide(path):
+            return
+        codesys_root = resolve_codesys_root(path)
+        if codesys_root is None:
+            return
+        # APInstaller-only stubs (e.g. C:/Program Files (x86)/CODESYS) are not IDEs.
+        if not _ide_exe_present(codesys_root):
+            return
+        seen.add(key)
+        roots.append(path)
 
-    search_bases = [
-        Path("C:/Program Files"),
-        Path("C:/Program Files (x86)"),
-        Path("D:/Program Files"),
-        Path("D:/"),
-    ]
+    search_bases: list[Path] = []
+    for drive in _iter_fixed_drive_roots():
+        search_bases.append(drive)
+        search_bases.append(drive / "Program Files")
+        search_bases.append(drive / "Program Files (x86)")
+
     for base in search_bases:
         if not base.is_dir():
             continue
@@ -123,6 +182,9 @@ def resolve_codesys_root(install_root: Path) -> Path | None:
     Иногда корень установки уже является CODESYS-каталогом.
     """
     if (install_root / "Common" / "CODESYS.exe").is_file():
+        return install_root
+    # XS Studio / OEM: Common\<Studio>.exe next to Script Commands
+    if (install_root / "Script Commands").is_dir() and _ide_exe_present(install_root):
         return install_root
     codesys_path = install_root / "CODESYS"
     if codesys_path.is_dir():
@@ -201,9 +263,28 @@ def copy_dotenv_if_present(repo_path: Path, script_path: Path) -> None:
 
 def symlink_install_repo_folder(repo: Path, destination: Path):
     symlink_folder = destination / "codescribe"
+    if symlink_folder.exists() or symlink_folder.is_symlink():
+        try:
+            if symlink_folder.resolve() == repo.resolve():
+                print_ok(f"codescribe link already points to repo: {symlink_folder}")
+                return
+        except OSError:
+            pass
+        print_warning(
+            f"WARNING: {symlink_folder} already exists and does not point to {repo}. "
+            f"Remove it and re-run install if you need to recreate the link."
+        )
+        return
     kdll = ctypes.windll.LoadLibrary("kernel32.dll")
     flag_is_a_directory = 1
-    kdll.CreateSymbolicLinkW(str(symlink_folder), str(repo), flag_is_a_directory)
+    ok = kdll.CreateSymbolicLinkW(str(symlink_folder), str(repo), flag_is_a_directory)
+    if ok == 0:
+        print_fail(
+            f"ERROR: CreateSymbolicLinkW failed for {symlink_folder} -> {repo}. "
+            f"Run install.bat as Administrator (or enable Windows Developer Mode)."
+        )
+        exit(0)
+    print_ok(f"Linked {symlink_folder} -> {repo}")
 
 
 if __name__ == "__main__":
