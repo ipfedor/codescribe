@@ -191,7 +191,7 @@ def import_directory_filtered(
 
 
 def import_changed_from_files(project):
-    _load_dotenv_if_present()
+    load_dotenv_if_present()
     # Keep unicode paths end-to-end (Windows Python 2.7; never utf-8 bytes).
     src_folder = ensure_unicode_path(get_src_folder(project))
     base_ref = import_git_base_ref()

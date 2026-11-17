@@ -452,7 +452,7 @@ def begin_export_folder(target_folder):
     Optional env ``CODESCRIBE_EXPORT_STAGING_ROOT``: staging and discard folders
     live under that directory instead of next to the project tree.
     """
-    _load_dotenv_if_present()
+    load_dotenv_if_present()
     target = ensure_unicode_path(target_folder)
     staging = export_staging_folder_for_target(target)
     root = _export_staging_root_from_env()
@@ -758,7 +758,7 @@ def _dotenv_candidate_paths():
     return paths
 
 
-def _load_dotenv_if_present():
+def load_dotenv_if_present():
     """
     Load KEY=VALUE pairs from .env into os.environ.
 
@@ -766,13 +766,15 @@ def _load_dotenv_if_present():
     Reload-safe: call again after editing .env (e.g. each export/import).
     Search order: CODESCRIBE_DOTENV, then .env in each codescribe repo root
     (abspath and realpath when installed via symlink).
+
+    Public (no leading ``_``): callers use ``from util import *``, which skips private names.
     """
     for path in _dotenv_candidate_paths():
         if os.path.isfile(path):
             _load_dotenv_file(path)
 
 
-_load_dotenv_if_present()
+load_dotenv_if_present()
 
 
 def _read_converter_path_file(repo_root):
