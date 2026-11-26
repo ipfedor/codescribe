@@ -63,6 +63,15 @@ _IEC_ADDR_RE = re.compile(
 _BUS_ADDR_SCAN_BYTES = 256 * 1024
 _BUS_ADDR_MISSING = (2, 10 ** 9, 0)
 
+# StructuredView Index sits at the end of native device XML (after Path).
+# import_native assigns Index by insertion order among siblings — it does not
+# keep the XML value — so nested import must sort by exported Index first.
+# Otherwise natural name (XF_E2 before XF_E16) or colliding local IEC (%IW0)
+# renumbers HighExt slots (e.g. XF_E16Y_A4_OUT 3 → 13).
+_INDEX_RE = re.compile(ur'<Single Name="Index" Type="int">(\d+)</Single>')
+_INDEX_TAIL_SCAN_BYTES = 32 * 1024
+_INDEX_MISSING = 10 ** 9
+
 
 def _iec_address_sort_tuple(addr):
     """(%IW0 / %IX52.0 / %QX6.0) → sortable (io, word, bit); I before Q."""
@@ -96,10 +105,37 @@ def _peek_first_iec_address(xml_path):
     return None
 
 
+def _peek_export_index(xml_path):
+    """
+    StructuredView Index from the tail of a native device export.
+
+    Uses the last ``Index`` in the tail (root entry); nested IsRoot=False
+    rows keep earlier Indices that we ignore for import order.
+    """
+    path = ensure_unicode_path(xml_path)
+    if not os.path.isfile(path):
+        return None
+    try:
+        size = os.path.getsize(path)
+        with io.open(path, u"rb") as f:
+            if size > _INDEX_TAIL_SCAN_BYTES:
+                f.seek(-_INDEX_TAIL_SCAN_BYTES, os.SEEK_END)
+            raw = f.read()
+        data = raw.decode(u"utf-8", u"ignore")
+    except (IOError, OSError, UnicodeError):
+        return None
+    last = None
+    for m in _INDEX_RE.finditer(data):
+        last = int(m.group(1))
+    return last
+
+
 def _bus_order_sort_tuple(folder_path, entry_name):
     """
-    Sort key for bus children: IEC address first, then natural name.
+    Sort key for bus children: exported Index, then IEC address, then name.
 
+    Index first — CODESYS rewrites Index to insertion order on import_native.
+    IEC remains a fallback when Index is missing (Owen A15 vs A21).
     For ``Name/`` folders, peek sibling ``Name.xml`` when present.
     """
     folder_path = ensure_unicode_path(folder_path)
@@ -111,11 +147,14 @@ def _bus_order_sort_tuple(folder_path, entry_name):
         if os.path.isfile(sibling):
             xml_path = sibling
         else:
-            return _BUS_ADDR_MISSING + (_natural_sort_key(entry_name),)
+            return (_INDEX_MISSING,) + _BUS_ADDR_MISSING + (_natural_sort_key(entry_name),)
     elif not entry_name.lower().endswith(u".xml"):
-        return _BUS_ADDR_MISSING + (_natural_sort_key(entry_name),)
+        return (_INDEX_MISSING,) + _BUS_ADDR_MISSING + (_natural_sort_key(entry_name),)
+    index = _peek_export_index(xml_path)
+    if index is None:
+        index = _INDEX_MISSING
     addr = _peek_first_iec_address(xml_path)
-    return _iec_address_sort_tuple(addr) + (_natural_sort_key(entry_name),)
+    return (index,) + _iec_address_sort_tuple(addr) + (_natural_sort_key(entry_name),)
 
 
 def no_export_device_tree(device_obj):
@@ -570,8 +609,10 @@ def _tracked_device_names(devices_folder):
 
 def _import_entry_sort_key(folder_path, entry_name):
     """
-    Import order: XML before same-named folder; within each group by bus IEC
-    address (then natural name). Keeps A15 after A21–A23 on Owen expansion.
+    Import order: XML before same-named folder; within each group by exported
+    Index (then IEC address, then natural name). Preserves HighExt / bus slot
+    Index across remove+reimport; IEC still orders Owen A15 after A21–A23 when
+    Index is absent.
     """
     full_path = ensure_unicode_path(os.path.join(folder_path, entry_name))
     is_dir = 1 if os.path.isdir(full_path) else 0
@@ -771,7 +812,10 @@ def import_device_tree_siblings(device_obj, device_folder, application=None):
 
 def _import_one_device_tree_entry(host_obj, devices_folder, entry, device_obj):
     """
-    Remove children of one tracked parent, then re-import that entry.
+    Re-import one devices/ entry (folder of children or leaf XML).
+
+    Folder path: each child is remove+reimport under the live parent (order from
+    ``_import_entry_sort_key`` so StructuredView Index matches the XML).
 
     ``device_obj`` is used to find parents; ``host_obj`` is HostObjectGuid target.
 
