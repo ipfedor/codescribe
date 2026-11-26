@@ -14,6 +14,51 @@ from util import *
 IMPLEMENTATION_DELIMITER_SPLIT = u"// --- BEGIN IMPLEMENTATION ---"
 IMPLEMENTATION_DELIMITER_INSERT = u"\n" + IMPLEMENTATION_DELIMITER_SPLIT + u"\n\n"
 
+# Fallback when the codescribe delimiter is absent (e.g. converter .st without marker).
+_END_VAR_RE = re.compile(ur"\bEND_VAR\b", re.IGNORECASE)
+_POU_HEADER_RE = re.compile(
+    ur"(?im)^\s*(?:PROGRAM|FUNCTION_BLOCK|FUNCTION|METHOD)\b[^\n]*"
+)
+
+
+def _consume_trailing_newline(text, pos):
+    """Advance past one LF or CRLF at pos (if present)."""
+    if pos < len(text) and text[pos] == u"\r":
+        pos += 1
+    if pos < len(text) and text[pos] == u"\n":
+        pos += 1
+    return pos
+
+
+def _split_st_declaration_implementation(content):
+    """
+    Split combined ST into declaration vs implementation.
+
+    1. codescribe marker ``// --- BEGIN IMPLEMENTATION ---`` (maxsplit=1)
+    2. else after the last ``END_VAR``
+    3. else after the PROGRAM|FUNCTION_BLOCK|FUNCTION|METHOD header line
+    4. else whole file is declaration (empty implementation)
+    """
+    # maxsplit=1: delimiter may appear in source comments; missing delimiter
+    # yields a single part (Python 2: "need more than 1 value to unpack").
+    parts = content.split(IMPLEMENTATION_DELIMITER_SPLIT, 1)
+    if len(parts) == 2:
+        return parts[0], parts[1]
+
+    last = None
+    for m in _END_VAR_RE.finditer(content):
+        last = m
+    if last is not None:
+        split_at = _consume_trailing_newline(content, last.end())
+        return content[:split_at], content[split_at:]
+
+    header = _POU_HEADER_RE.search(content)
+    if header is not None:
+        split_at = _consume_trailing_newline(content, header.end())
+        return content[:split_at], content[split_at:]
+
+    return content, u""
+
 
 def write_st(obj, f):
     f.write(obj.textual_declaration.text)
@@ -28,7 +73,7 @@ def write_st_decl_only(obj, f):
 def import_st(f, obj):
     f.seek(0)
     content = f.read()  # уже unicode, если файл открыт с encoding='utf-8'
-    declaration, implementation = content.split(IMPLEMENTATION_DELIMITER_SPLIT)
+    declaration, implementation = _split_st_declaration_implementation(content)
     obj.textual_declaration.replace(declaration.strip() + u"\n")
     obj.textual_implementation.replace(implementation.strip() + u"\n")
 
@@ -828,7 +873,8 @@ def import_method_st(child, dir_path, dir_parent_obj, import_dir_fn):
     full_path = os.path.join(dir_path, child)
     full_path_bytes = ensure_unicode_path(full_path)
     filename, _ = os.path.splitext(child)
-    parent_name, method_name = filename.split(u".")
+    # maxsplit=1: method names may contain extra dots (same as remove_object path).
+    parent_name, method_name = filename.split(u".", 1)
     parent_obj = first_of_type_or_error(
         dir_parent_obj.find(parent_name),
         ObjectType.POU,
