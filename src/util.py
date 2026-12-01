@@ -61,6 +61,15 @@ def first_or_error(lst, err):
     except StopIteration:
         raise ValueError(err)
 
+def log_elapsed(label, t0):
+    """Light timing line for export/import phases (CODESYS Messages)."""
+    try:
+        elapsed = time.time() - t0
+    except Exception:
+        return
+    safe_print(u"  timing: " + ensure_unicode_path(label) + u" " + (u"%.2fs" % elapsed))
+
+
 def safe_print(msg):
     """
     Print to XS Studio / CODESYS Messages.

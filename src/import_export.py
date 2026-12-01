@@ -116,50 +116,77 @@ _HOST_GUID_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# path -> (mtime, size, value) caches for repeated peeks during one import/export.
+_XML_BIT_HEAVY_CACHE = {}
+_EXPORT_ROOT_META_CACHE = {}
+
+
+def _file_identity(path_bytes):
+    try:
+        st = os.stat(path_bytes)
+        return (st.st_mtime, st.st_size)
+    except (OSError, IOError):
+        return None
+
+
+def clear_xml_peek_caches():
+    """Drop path peeks (call at start/end of import or export runs)."""
+    _XML_BIT_HEAVY_CACHE.clear()
+    _EXPORT_ROOT_META_CACHE.clear()
+
 
 def xml_bit_heavy_reason(path_bytes):
     """Return a short reason if native XML must not be fully loaded, else None."""
     path_bytes = ensure_unicode_path(path_bytes)
+    ident = _file_identity(path_bytes)
+    if ident is not None:
+        cached = _XML_BIT_HEAVY_CACHE.get(path_bytes)
+        if cached is not None and cached[0] == ident[0] and cached[1] == ident[1]:
+            return cached[2]
     try:
         size = os.path.getsize(path_bytes)
     except OSError:
         return None
+    reason = None
     if size > _XML_FULL_READ_MAX_BYTES:
-        return unicode(size) + u" bytes"
-    if size < _XML_BIT_HEAVY_MIN_SCAN_BYTES:
-        return None
-    bit0 = 0
-    create_bit_true = False
-    max_array_hi = -1
-    scanned = 0
-    overlap = u""
-    try:
-        with io.open(path_bytes, u"r", encoding=u"utf-8") as f:
-            while scanned < _XML_BIT_HEAVY_SCAN_BYTES:
-                chunk = f.read(65536)
-                if not chunk:
-                    break
-                scanned += len(chunk)
-                data = overlap + chunk
-                overlap = data[-80:]
-                bit0 += data.count(u">Bit0</")
-                if (not create_bit_true) and (_XML_CREATE_BIT_TRUE in data):
-                    create_bit_true = True
-                for m in _XML_ARRAY_WORD_RE.finditer(data):
-                    hi = int(m.group(1))
-                    if hi > max_array_hi:
-                        max_array_hi = hi
-                if bit0 >= _XML_BIT_HEAVY_BIT0_MIN:
-                    return unicode(bit0) + u" Bit0 channels"
-                if create_bit_true and max_array_hi >= _XML_BIT_HEAVY_ARRAY_MIN:
-                    return (
-                        u"CreateBitChannels ARRAY[0.."
-                        + unicode(max_array_hi)
-                        + u"]"
-                    )
-    except (IOError, OSError, UnicodeError):
-        return None
-    return None
+        reason = unicode(size) + u" bytes"
+    elif size >= _XML_BIT_HEAVY_MIN_SCAN_BYTES:
+        bit0 = 0
+        create_bit_true = False
+        max_array_hi = -1
+        scanned = 0
+        overlap = u""
+        try:
+            with io.open(path_bytes, u"r", encoding=u"utf-8") as f:
+                while scanned < _XML_BIT_HEAVY_SCAN_BYTES:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    scanned += len(chunk)
+                    data = overlap + chunk
+                    overlap = data[-80:]
+                    bit0 += data.count(u">Bit0</")
+                    if (not create_bit_true) and (_XML_CREATE_BIT_TRUE in data):
+                        create_bit_true = True
+                    for m in _XML_ARRAY_WORD_RE.finditer(data):
+                        hi = int(m.group(1))
+                        if hi > max_array_hi:
+                            max_array_hi = hi
+                    if bit0 >= _XML_BIT_HEAVY_BIT0_MIN:
+                        reason = unicode(bit0) + u" Bit0 channels"
+                        break
+                    if create_bit_true and max_array_hi >= _XML_BIT_HEAVY_ARRAY_MIN:
+                        reason = (
+                            u"CreateBitChannels ARRAY[0.."
+                            + unicode(max_array_hi)
+                            + u"]"
+                        )
+                        break
+        except (IOError, OSError, UnicodeError):
+            reason = None
+    if ident is not None:
+        _XML_BIT_HEAVY_CACHE[path_bytes] = (ident[0], ident[1], reason)
+    return reason
 
 
 def xml_is_bit_heavy(path_bytes):
@@ -191,6 +218,26 @@ def skip_bit_heavy_native_import(path_bytes, live_name=None):
     return True
 
 
+def _timestamps_need_normalize(path_bytes, size):
+    """True if any Timestamp value is not already 0 (stop at first hit)."""
+    with io.open(path_bytes, "r", encoding="utf-8") as src:
+        if size > 512 * 1024:
+            for line in src:
+                m = _TIMESTAMP_LINE_RE.match(line.rstrip(u"\r\n"))
+                if not m:
+                    continue
+                inner = line[m.end("prefix") : m.start("suffix")]
+                if inner.strip() != u"0":
+                    return True
+            return False
+        text = src.read()
+        for m in _TIMESTAMP_LINE_RE.finditer(text):
+            inner = text[m.end("prefix") : m.start("suffix")]
+            if inner.strip() != u"0":
+                return True
+        return False
+
+
 def _normalize_export_timestamps_once(path_bytes):
     try:
         size = os.path.getsize(path_bytes)
@@ -199,6 +246,10 @@ def _normalize_export_timestamps_once(path_bytes):
 
     # Very large native exports: skip post-processing to limit peak memory in CodeSYS.
     if size > _XML_FULL_READ_MAX_BYTES:
+        return
+
+    # Skip rewrite+rename when export already has Timestamp=0 (e.g. restored prior XML).
+    if not _timestamps_need_normalize(path_bytes, size):
         return
 
     tmp_path = path_bytes + u".codescribe_ts_tmp"
@@ -463,22 +514,31 @@ def write_native_preserving_io_maps(obj, path, recursive=False):
     """export_native; keep previous bit maps only when new export strips them."""
     path_bytes = ensure_unicode_path(path)
     previous = u""
-    if os.path.isfile(path_bytes):
-        prev_reason = xml_bit_heavy_reason(path_bytes)
+    # Staging writes land on a fresh path — still reuse live export for I/O maps.
+    previous_candidates = [path_bytes]
+    live_path = live_export_path_from_staging(path_bytes)
+    if live_path != path_bytes:
+        previous_candidates.append(live_path)
+    for prev_path in previous_candidates:
+        if not os.path.isfile(prev_path):
+            continue
+        prev_reason = xml_bit_heavy_reason(prev_path)
         if prev_reason:
             safe_print(
                 u"  Skip unfolding bit-heavy I/O XML: "
-                + os.path.basename(path_bytes)
+                + os.path.basename(prev_path)
                 + u" ("
                 + prev_reason
                 + u")"
             )
-        else:
-            try:
-                with io.open(path_bytes, u"r", encoding=u"utf-8") as f:
-                    previous = f.read()
-            except (IOError, OSError):
-                previous = u""
+            previous = u""
+            break
+        try:
+            with io.open(prev_path, u"r", encoding=u"utf-8") as f:
+                previous = f.read()
+            break
+        except (IOError, OSError):
+            previous = u""
     write_native(obj, path_bytes, recursive=recursive)
     new_reason = xml_bit_heavy_reason(path_bytes)
     if new_reason:
@@ -536,12 +596,36 @@ def read_native(f, obj):
     obj.import_native(path_bytes)
 
 
-def read_native_under_parent(path, parent_obj, host_obj=None):
+def read_native_many(paths, parent_obj):
     """
-    import_native under parent_obj, rewriting stale Guids from another session.
+    Batch import_native under parent_obj (one ScriptEngine round-trip).
 
-    Strips word/dword IoMapping copies before import.
-    Always inserts a new child — never an in-place update.
+    ``paths`` must already be prepared (Guid rewrite / I/O fill temps).
+    Falls back to sequential import_native on failure.
+    """
+    prepared = [ensure_unicode_path(p) for p in paths]
+    if not prepared:
+        return
+    if len(prepared) == 1:
+        parent_obj.import_native(prepared[0])
+        return
+    try:
+        parent_obj.import_native(prepared)
+    except Exception as e:
+        safe_print(
+            u"Warning: batch import_native failed ("
+            + unicode(e)
+            + u"); falling back to per-file"
+        )
+        for p in prepared:
+            parent_obj.import_native(p)
+
+
+def prepare_native_under_parent(path, parent_obj, host_obj=None):
+    """
+    Prepare device/communication XML for import_native (I/O maps + Guid rewrite).
+
+    Returns ``(import_path, temp_paths)``. Caller must delete ``temp_paths``.
     """
     original_path = ensure_unicode_path(path)
     live_parent = _object_guid(parent_obj)
@@ -561,79 +645,90 @@ def read_native_under_parent(path, parent_obj, host_obj=None):
 
     temps = []
     work_path = original_path
-    try:
-        heavy = xml_bit_heavy_reason(original_path)
-        if heavy:
-            # Need the device in the tree (e.g. Modbus master stub for AB*),
-            # but never load the whole XML into Python unicode / I/O unfold.
-            safe_print(
-                u"  Import without unfold (bit-heavy): "
-                + os.path.basename(original_path)
-                + u" ("
-                + heavy
-                + u")"
-            )
-            import_path = original_path
-            if live_parent or live_host:
-                guid_tmp = original_path + u".codescribe_device_guid.tmp"
-                if _rewrite_native_device_import_guids(
-                    original_path,
-                    live_parent,
-                    guid_tmp,
-                    live_host_guid=live_host,
-                    stream=True,
-                ):
-                    temps.append(guid_tmp)
-                    import_path = guid_tmp
-            read_native(import_path, parent_obj)
-            return True
-
-        try:
-            with io.open(original_path, u"r", encoding=u"utf-8") as f:
-                src_text = f.read()
-            prepared, n_stripped, n_filled = prepare_device_io_mapping_xml(src_text)
-            if n_stripped or n_filled:
-                fill_tmp = original_path + u".codescribe_iomap_fill.tmp"
-                with io.open(fill_tmp, u"w", encoding=u"utf-8") as f:
-                    f.write(prepared)
-                temps.append(fill_tmp)
-                work_path = fill_tmp
-                if n_stripped:
-                    safe_print(
-                        u"Cleared "
-                        + unicode(n_stripped)
-                        + u" word/dword IoMapping copies before import: "
-                        + os.path.basename(original_path)
-                    )
-                if n_filled:
-                    safe_print(
-                        u"Filled "
-                        + unicode(n_filled)
-                        + u" empty bit IoMappings before import: "
-                        + os.path.basename(original_path)
-                    )
-        except (IOError, OSError):
-            pass
-
-        import_path = work_path
+    heavy = xml_bit_heavy_reason(original_path)
+    if heavy:
+        safe_print(
+            u"  Import without unfold (bit-heavy): "
+            + os.path.basename(original_path)
+            + u" ("
+            + heavy
+            + u")"
+        )
+        import_path = original_path
         if live_parent or live_host:
             guid_tmp = original_path + u".codescribe_device_guid.tmp"
             if _rewrite_native_device_import_guids(
-                work_path, live_parent, guid_tmp, live_host_guid=live_host
+                original_path,
+                live_parent,
+                guid_tmp,
+                live_host_guid=live_host,
+                stream=True,
             ):
                 temps.append(guid_tmp)
                 import_path = guid_tmp
-                safe_print(
-                    u"Rewrote device import Guids for "
-                    + os.path.basename(original_path)
-                    + (u" (host=" + live_host + u")" if live_host else u"")
-                )
-            elif live_host:
-                safe_print(
-                    u"Guid rewrite skipped (already matched) for "
-                    + os.path.basename(original_path)
-                )
+        return import_path, temps
 
+    try:
+        with io.open(original_path, u"r", encoding=u"utf-8") as f:
+            src_text = f.read()
+        prepared, n_stripped, n_filled = prepare_device_io_mapping_xml(src_text)
+        if n_stripped or n_filled:
+            fill_tmp = original_path + u".codescribe_iomap_fill.tmp"
+            with io.open(fill_tmp, u"w", encoding=u"utf-8") as f:
+                f.write(prepared)
+            temps.append(fill_tmp)
+            work_path = fill_tmp
+            if n_stripped:
+                safe_print(
+                    u"Cleared "
+                    + unicode(n_stripped)
+                    + u" word/dword IoMapping copies before import: "
+                    + os.path.basename(original_path)
+                )
+            if n_filled:
+                safe_print(
+                    u"Filled "
+                    + unicode(n_filled)
+                    + u" empty bit IoMappings before import: "
+                    + os.path.basename(original_path)
+                )
+    except (IOError, OSError):
+        pass
+
+    import_path = work_path
+    if live_parent or live_host:
+        guid_tmp = original_path + u".codescribe_device_guid.tmp"
+        if _rewrite_native_device_import_guids(
+            work_path, live_parent, guid_tmp, live_host_guid=live_host
+        ):
+            temps.append(guid_tmp)
+            import_path = guid_tmp
+            safe_print(
+                u"Rewrote device import Guids for "
+                + os.path.basename(original_path)
+                + (u" (host=" + live_host + u")" if live_host else u"")
+            )
+        elif live_host:
+            safe_print(
+                u"Guid rewrite skipped (already matched) for "
+                + os.path.basename(original_path)
+            )
+    return import_path, temps
+
+
+def read_native_under_parent(path, parent_obj, host_obj=None):
+    """
+    import_native under parent_obj, rewriting stale Guids from another session.
+
+    Strips word/dword IoMapping copies before import.
+    Always inserts a new child — never an in-place update.
+    """
+    original_path = ensure_unicode_path(path)
+    temps = []
+    try:
+        import_path, temps = prepare_native_under_parent(
+            original_path, parent_obj, host_obj
+        )
         try:
             read_native(import_path, parent_obj)
         except Exception as e:
@@ -703,7 +798,9 @@ def export_pou(child_obj, parent_obj, parent_folder_path, export_child_fn):
 
 def import_pou_st(child, dir_path, dir_parent_obj, import_dir_fn):
     filename, _ = os.path.splitext(child)
-    pou_obj = dir_parent_obj.create_pou(filename)
+    pou_obj = first_of_type_or_none(dir_parent_obj.find(filename), ObjectType.POU)
+    if pou_obj is None:
+        pou_obj = dir_parent_obj.create_pou(filename)
     full_path = os.path.join(dir_path, child)
     full_path_bytes = ensure_unicode_path(full_path)
     with io.open(full_path_bytes, "r", encoding='utf-8') as f:
@@ -847,7 +944,9 @@ def export_dut(child_obj, parent_obj, parent_folder_path, export_child_fn):
 
 def import_dut(child, dir_path, dir_parent_obj, import_dir_fn):
     filename, _ = os.path.splitext(child)
-    dut_obj = dir_parent_obj.create_dut(filename)
+    dut_obj = first_of_type_or_none(dir_parent_obj.find(filename), ObjectType.DUT)
+    if dut_obj is None:
+        dut_obj = dir_parent_obj.create_dut(filename)
     full_path = os.path.join(dir_path, child)
     full_path_bytes = ensure_unicode_path(full_path)
     with io.open(full_path_bytes, "r", encoding='utf-8') as f:
@@ -881,7 +980,15 @@ def import_method_st(child, dir_path, dir_parent_obj, import_dir_fn):
         parent_name + u" should have been created, but cannot be found",
     )
 
-    method_obj = parent_obj.create_method(method_name)
+    method_obj = None
+    for sub in parent_obj.get_children():
+        if sub.get_name() != method_name:
+            continue
+        if get_object_type(sub) in (ObjectType.METHOD, ObjectType.METHOD_NORET):
+            method_obj = sub
+            break
+    if method_obj is None:
+        method_obj = parent_obj.create_method(method_name)
     with io.open(full_path_bytes, "r", encoding='utf-8') as f:
         import_st(f, method_obj)
 
@@ -987,24 +1094,31 @@ def _read_export_head(full_path, size=8192):
 
 
 def _peek_export_root_meta(full_path):
-    head = _read_export_head(full_path)
-    if not head:
-        return None
-    type_m = _EXPORT_ROOT_TYPE_GUID_RE.search(head)
-    guid_m = _EXPORT_ROOT_GUID_RE.search(head)
-    parent_m = _EXPORT_ROOT_PARENT_GUID_RE.search(head)
-    name_m = _EXPORT_ROOT_OBJECT_NAME_RE.search(head)
-    if not type_m and not guid_m and not parent_m and not name_m:
-        return None
-    meta = {}
-    if type_m:
-        meta[u"type_guid"] = _normalize_object_guid(type_m.group(1))
-    if guid_m:
-        meta[u"guid"] = _normalize_object_guid(guid_m.group(1))
-    if parent_m:
-        meta[u"parent_guid"] = _normalize_object_guid(parent_m.group(1))
-    if name_m:
-        meta[u"name"] = name_m.group(1)
+    path_bytes = ensure_unicode_path(full_path)
+    ident = _file_identity(path_bytes)
+    if ident is not None:
+        cached = _EXPORT_ROOT_META_CACHE.get(path_bytes)
+        if cached is not None and cached[0] == ident[0] and cached[1] == ident[1]:
+            return cached[2]
+    head = _read_export_head(path_bytes)
+    meta = None
+    if head:
+        type_m = _EXPORT_ROOT_TYPE_GUID_RE.search(head)
+        guid_m = _EXPORT_ROOT_GUID_RE.search(head)
+        parent_m = _EXPORT_ROOT_PARENT_GUID_RE.search(head)
+        name_m = _EXPORT_ROOT_OBJECT_NAME_RE.search(head)
+        if type_m or guid_m or parent_m or name_m:
+            meta = {}
+            if type_m:
+                meta[u"type_guid"] = _normalize_object_guid(type_m.group(1))
+            if guid_m:
+                meta[u"guid"] = _normalize_object_guid(guid_m.group(1))
+            if parent_m:
+                meta[u"parent_guid"] = _normalize_object_guid(parent_m.group(1))
+            if name_m:
+                meta[u"name"] = name_m.group(1)
+    if ident is not None:
+        _EXPORT_ROOT_META_CACHE[path_bytes] = (ident[0], ident[1], meta)
     return meta
 
 
@@ -1257,6 +1371,33 @@ def _rewrite_native_device_import_guids_stream(
     return changed
 
 
+def _native_import_guids_already_match(src_path, live_parent_guid, live_host_guid=None):
+    """
+    Cheap head peek: skip full Guid rewrite when ParentGuid / first HostObjectGuid
+    already match the live project.
+    """
+    live_parent = _normalize_object_guid(live_parent_guid)
+    live_host = _normalize_object_guid(live_host_guid)
+    if not live_parent and not live_host:
+        return True
+    head = _read_export_head(src_path, size=16384)
+    if not head:
+        return False
+    if live_parent:
+        m = _EXPORT_ROOT_PARENT_GUID_RE.search(head)
+        if not m or _normalize_object_guid(m.group(1)) != live_parent:
+            return False
+    if live_host:
+        m = re.search(
+            ur'<Single Name="HostObjectGuid" Type="System\.Guid">([^<]+)</Single>',
+            head,
+            re.IGNORECASE,
+        )
+        if not m or _normalize_object_guid(m.group(1)) != live_host:
+            return False
+    return True
+
+
 def _rewrite_native_device_import_guids(
     src_path, live_parent_guid, dest_path, live_host_guid=None, stream=False
 ):
@@ -1274,6 +1415,8 @@ def _rewrite_native_device_import_guids(
     live_parent = _normalize_object_guid(live_parent_guid)
     live_host = _normalize_object_guid(live_host_guid)
     if not live_parent and not live_host:
+        return False
+    if _native_import_guids_already_match(src_bytes, live_parent, live_host):
         return False
     if stream or xml_is_bit_heavy(src_bytes):
         changed = _rewrite_native_device_import_guids_stream(
@@ -1366,6 +1509,10 @@ def remove_object_for_import_child(child, dir_path, dir_parent_obj, application_
 
     Used immediately before importing that file so unrelated objects (e.g. GVL,
     PLC_PRG, Libs) are not deleted up front and lost when import aborts midway.
+
+    Textual ST POU/DUT/method files update in place (no remove) to avoid
+    create_* round-trips and preserve Guids; orphan members are cleaned after
+    the directory pass.
     """
     try:
         if child.lower().endswith(u".xml.st"):
@@ -1400,6 +1547,22 @@ def remove_object_for_import_child(child, dir_path, dir_parent_obj, application_
             return
         name = filename.replace(u".vis", u"")
         _remove_named_child(dir_parent_obj, name, (ObjectType.VISUALISATION,))
+        return
+
+    # ST POU / DUT / method: import_* updates textual declaration in place.
+    # Still remove a same-named object of the wrong type so create_* can succeed.
+    if ext == u".st":
+        if u"." in filename:
+            return
+        for obj in list(dir_parent_obj.get_children()):
+            if obj.get_name() != filename:
+                continue
+            obj_type = get_object_type(obj)
+            if obj_type in (ObjectType.POU, ObjectType.DUT):
+                return
+            safe_print(u"Removing " + filename)
+            obj.remove()
+            return
         return
 
     if u"." in filename:
@@ -1443,6 +1606,44 @@ def remove_object_for_import_child(child, dir_path, dir_parent_obj, application_
         return
 
 
+def remove_orphan_sub_pou_members(parent_obj, dir_path):
+    """
+    Remove METHOD/ACTION/… under POUs with no matching Parent.Child file.
+
+    Needed because textual ST POUs are updated in place (parent Guid kept) and
+    no longer wipe children via remove+recreate.
+    """
+    dir_path = ensure_unicode_path(dir_path)
+    expected_members = set()
+    try:
+        names = os.listdir(dir_path)
+    except (OSError, IOError):
+        return
+    for child in names:
+        try:
+            if child.lower().endswith(u".xml.st"):
+                continue
+        except Exception:
+            pass
+        filename, ext = os.path.splitext(child)
+        if ext not in (u".st", u".xml") or u"." not in filename:
+            continue
+        parent_name, member_name = filename.split(u".", 1)
+        expected_members.add((parent_name, member_name))
+
+    for obj in list(parent_obj.get_children()):
+        if get_object_type(obj) != ObjectType.POU:
+            continue
+        pou_name = obj.get_name()
+        for sub in list(obj.get_children()):
+            if get_object_type(sub) not in SUB_POU_MEMBER_TYPES:
+                continue
+            if (pou_name, sub.get_name()) in expected_members:
+                continue
+            safe_print(u"Removing orphan " + pou_name + u"." + sub.get_name())
+            sub.remove()
+
+
 def remove_orphans_in_parent(parent_obj, dir_path):
     """Remove application objects with no matching file on disk (after full import)."""
     dir_path_bytes = ensure_unicode_path(dir_path)
@@ -1450,6 +1651,7 @@ def remove_orphans_in_parent(parent_obj, dir_path):
         return
 
     expected = collect_application_import_object_names(dir_path)
+    remove_orphan_sub_pou_members(parent_obj, dir_path)
     for obj in list(parent_obj.get_children()):
         name = obj.get_name()
         obj_type = get_object_type(obj)

@@ -4,7 +4,8 @@ import os
 import re
 
 from import_export import (
-    read_native_under_parent,
+    prepare_native_under_parent,
+    read_native_many,
     skip_bit_heavy_native_import,
     write_native,
     write_native_preserving_io_maps,
@@ -120,6 +121,8 @@ def import_communication(communication_obj, device_folder, host_device_obj=None)
                 continue
             child.remove()
 
+        prepared_paths = []
+        prepared_temps = []
         try:
             for child_base, import_file_path in xml_paths:
                 if child_base in keep_names:
@@ -131,9 +134,13 @@ def import_communication(communication_obj, device_folder, host_device_obj=None)
                     + child_base
                     + u".xml"
                 )
-                read_native_under_parent(
+                import_path, temps = prepare_native_under_parent(
                     import_file_path, top_level_device, host_device_obj
                 )
+                prepared_paths.append(import_path)
+                prepared_temps.extend(temps)
+            if prepared_paths:
+                read_native_many(prepared_paths, top_level_device)
         except Exception as e:
             safe_print(
                 u"Warning: communication import failed for "
@@ -141,6 +148,12 @@ def import_communication(communication_obj, device_folder, host_device_obj=None)
                 + u": "
                 + unicode(e)
             )
+        finally:
+            for tmp in prepared_temps:
+                try:
+                    os.remove(ensure_unicode_path(tmp))
+                except (OSError, IOError):
+                    pass
 
 
 def remove_tracked_communication_devices(communication_obj):

@@ -4,6 +4,7 @@ from __future__ import print_function
 
 import gc
 import os
+import time
 
 import scriptengine  # type: ignore
 
@@ -13,7 +14,11 @@ from entrypoint import (
     get_device_entrypoints,
     get_src_folder,
 )
-from import_export import OBJECT_TYPE_TO_EXPORT_FUNCTION, write_native
+from import_export import (
+    OBJECT_TYPE_TO_EXPORT_FUNCTION,
+    clear_xml_peek_caches,
+    write_native,
+)
 from object_type import ObjectType, get_object_type
 from util import *
 
@@ -42,10 +47,12 @@ def export_child(child_obj, parent_obj, parent_folder_path):
 try:
     print_python_version()
     assert_project_open()
+    clear_xml_peek_caches()
 
     src_folder = get_src_folder(scriptengine.projects.primary)
     staging_folder = begin_export_folder(src_folder)
     safe_print(u"Writing PLC Logic to: " + staging_folder)
+    t_all = time.time()
 
     for device_obj in get_device_entrypoints(scriptengine.projects.primary):
         device_name = device_obj.get_name()
@@ -59,19 +66,27 @@ try:
         )
         os.mkdir(application_folder)
 
+        t0 = time.time()
         for child_obj in application.get_children():
             safe_print(u"  Exporting: " + child_obj.get_name())
             export_child(child_obj, application, application_folder)
+        log_elapsed(u"application export " + device_name, t0)
 
     # Replace only Device/application/; leave devices/ and communication/ on disk.
+    t0 = time.time()
     live_app_folders = finalize_export_named_subfolders(
         src_folder, staging_folder, APPLICATION_FOLDER_NAME
     )
+    log_elapsed(u"finalize PLC Logic folders", t0)
     gc.collect()
+    t0 = time.time()
     for app_folder in live_app_folders:
         try_run_codesys_export_converter(app_folder, target_folder=src_folder)
         safe_print(u"  " + app_folder)
+    log_elapsed(u"XML converter", t0)
     clear_active_export_staging()
+    clear_xml_peek_caches()
+    log_elapsed(u"PLC Logic export total", t_all)
     safe_print(u"PLC Logic export folder: " + src_folder)
 except ExportFolderLockedError:
     raise

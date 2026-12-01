@@ -8,6 +8,8 @@ import tempfile
 
 from import_export import (
     count_io_variable_mappings,
+    prepare_native_under_parent,
+    read_native_many,
     read_native_under_parent,
     skip_bit_heavy_native_import,
     write_native,
@@ -90,19 +92,17 @@ def _iec_address_sort_tuple(addr):
     return (io, word, bit)
 
 
+_BUS_ORDER_PEEK_CACHE = {}
+
+
+def clear_device_tree_peek_caches():
+    _BUS_ORDER_PEEK_CACHE.clear()
+
+
 def _peek_first_iec_address(xml_path):
     """Cheap head-scan for first non-empty fixed IEC address in a device XML."""
-    path = ensure_unicode_path(xml_path)
-    if not os.path.isfile(path):
-        return None
-    try:
-        with io.open(path, u"r", encoding=u"utf-8") as f:
-            data = f.read(_BUS_ADDR_SCAN_BYTES)
-    except (IOError, OSError, UnicodeError):
-        return None
-    for m in _IEC_ADDR_RE.finditer(data):
-        return m.group(1)
-    return None
+    index, addr = _peek_bus_order_fields(xml_path)
+    return addr
 
 
 def _peek_export_index(xml_path):
@@ -112,22 +112,54 @@ def _peek_export_index(xml_path):
     Uses the last ``Index`` in the tail (root entry); nested IsRoot=False
     rows keep earlier Indices that we ignore for import order.
     """
+    index, addr = _peek_bus_order_fields(xml_path)
+    return index
+
+
+def _peek_bus_order_fields(xml_path):
+    """
+    One open for Index (file tail) + first IEC address (file head).
+
+    Returns ``(index_or_None, iec_addr_or_None)``. Cached by mtime/size.
+    """
     path = ensure_unicode_path(xml_path)
     if not os.path.isfile(path):
-        return None
+        return None, None
     try:
-        size = os.path.getsize(path)
+        st = os.stat(path)
+        ident = (st.st_mtime, st.st_size)
+    except (OSError, IOError):
+        return None, None
+    cached = _BUS_ORDER_PEEK_CACHE.get(path)
+    if cached is not None and cached[0] == ident[0] and cached[1] == ident[1]:
+        return cached[2], cached[3]
+
+    index = None
+    addr = None
+    try:
+        size = ident[1]
         with io.open(path, u"rb") as f:
+            head_n = min(size, _BUS_ADDR_SCAN_BYTES)
+            head_raw = f.read(head_n)
             if size > _INDEX_TAIL_SCAN_BYTES:
                 f.seek(-_INDEX_TAIL_SCAN_BYTES, os.SEEK_END)
-            raw = f.read()
-        data = raw.decode(u"utf-8", u"ignore")
+                tail_raw = f.read()
+            elif size > head_n:
+                f.seek(head_n)
+                tail_raw = head_raw + f.read()
+            else:
+                tail_raw = head_raw
+        head = head_raw.decode(u"utf-8", u"ignore")
+        for m in _IEC_ADDR_RE.finditer(head):
+            addr = m.group(1)
+            break
+        tail = tail_raw.decode(u"utf-8", u"ignore")
+        for m in _INDEX_RE.finditer(tail):
+            index = int(m.group(1))
     except (IOError, OSError, UnicodeError):
-        return None
-    last = None
-    for m in _INDEX_RE.finditer(data):
-        last = int(m.group(1))
-    return last
+        pass
+    _BUS_ORDER_PEEK_CACHE[path] = (ident[0], ident[1], index, addr)
+    return index, addr
 
 
 def _bus_order_sort_tuple(folder_path, entry_name):
@@ -150,10 +182,9 @@ def _bus_order_sort_tuple(folder_path, entry_name):
             return (_INDEX_MISSING,) + _BUS_ADDR_MISSING + (_natural_sort_key(entry_name),)
     elif not entry_name.lower().endswith(u".xml"):
         return (_INDEX_MISSING,) + _BUS_ADDR_MISSING + (_natural_sort_key(entry_name),)
-    index = _peek_export_index(xml_path)
+    index, addr = _peek_bus_order_fields(xml_path)
     if index is None:
         index = _INDEX_MISSING
-    addr = _peek_first_iec_address(xml_path)
     return (index,) + _iec_address_sort_tuple(addr) + (_natural_sort_key(entry_name),)
 
 
@@ -626,6 +657,40 @@ def _import_nested_device_xmls(folder_path, device_node, host_device_obj):
         os.listdir(folder_path),
         key=lambda entry: _import_entry_sort_key(folder_path, entry),
     )
+    batch_paths = []
+    batch_temps = []
+
+    def _flush_batch():
+        # Flushed before bit-heavy keeps so Index order stays interleaved.
+        if not batch_paths:
+            return
+        try:
+            if len(batch_paths) == 1:
+                read_native_many(batch_paths, device_node)
+            else:
+                safe_print(
+                    u"  Device batch import: "
+                    + device_node.get_name()
+                    + u"/ ("
+                    + unicode(len(batch_paths))
+                    + u" xml)"
+                )
+                read_native_many(batch_paths, device_node)
+        except Exception as e:
+            safe_print(
+                u"Warning: device batch import failed under "
+                + device_node.get_name()
+                + u": "
+                + unicode(e)
+            )
+        for tmp in batch_temps:
+            try:
+                os.remove(ensure_unicode_path(tmp))
+            except (OSError, IOError):
+                pass
+        del batch_paths[:]
+        del batch_temps[:]
+
     for child_name in entries:
         try:
             if _as_unicode_name(child_name).lower().endswith(u".xml.st"):
@@ -636,6 +701,7 @@ def _import_nested_device_xmls(folder_path, device_node, host_device_obj):
         full_path = ensure_unicode_path(os.path.join(folder_path, child_name))
 
         if os.path.isdir(full_path):
+            _flush_batch()
             slot_node = _find_child_device(device_node, _as_unicode_name(child_name))
             if slot_node is None:
                 safe_print(
@@ -666,6 +732,7 @@ def _import_nested_device_xmls(folder_path, device_node, host_device_obj):
         # Do not remove+reimport the huge recursive flat when the live slot exists —
         # Errno 32 / failed import would delete the master and skip the slave folder.
         if os.path.isdir(sibling_dir):
+            _flush_batch()
             slot_node = _find_child_device(device_node, child_base)
             if slot_node is None:
                 if not os.path.isfile(full_path):
@@ -716,19 +783,29 @@ def _import_nested_device_xmls(folder_path, device_node, host_device_obj):
             continue
         if not os.path.isfile(full_path):
             continue
+        existing = _find_child_device(device_node, child_base)
+        live_name = existing.get_name() if existing is not None else None
+        if skip_bit_heavy_native_import(full_path, live_name=live_name):
+            # Import any prepared siblings before this keep so Index stays interleaved.
+            _flush_batch()
+            continue
+        _remove_child_device_by_name(device_node, child_base)
         try:
-            _import_device_xml_under_parent(
-                full_path, device_node, host_device_obj, child_base
+            import_path, temps = prepare_native_under_parent(
+                full_path, device_node, host_device_obj
             )
+            batch_paths.append(import_path)
+            batch_temps.extend(temps)
         except Exception as e:
             safe_print(
-                u"Warning: device import failed for "
+                u"Warning: device import prepare failed for "
                 + device_node.get_name()
                 + u"/"
                 + _as_unicode_name(child_name)
                 + u": "
                 + unicode(e)
             )
+    _flush_batch()
 
 
 def _clear_device_children(device_node):

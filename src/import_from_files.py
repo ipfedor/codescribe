@@ -2,9 +2,13 @@
 # REMEMBER: this is python 2.7
 import io
 import os
+import time
 
 from communication_import_export import import_communication
-from device_tree_import_export import import_device_tree_siblings
+from device_tree_import_export import (
+    clear_device_tree_peek_caches,
+    import_device_tree_siblings,
+)
 from entrypoint import (
     APPLICATION_FOLDER_NAME,
     find_application,
@@ -155,30 +159,41 @@ def import_application_from_device(device_obj, device_folder):
     application_folder = ensure_unicode_path(
         os.path.join(device_folder, APPLICATION_FOLDER_NAME)
     )
+    t0 = time.time()
     import_directory(application_folder, application, application)
     remove_orphans_in_parent(application, application_folder)
+    log_elapsed(u"application import " + device_obj.get_name(), t0)
     return application
 
 
 def import_plc_logic_from_files(project):
     # Keep unicode paths end-to-end (Windows Python 2.7; never utf-8 bytes).
+    clear_xml_peek_caches()
+    clear_device_tree_peek_caches()
     src_folder = ensure_unicode_path(get_src_folder(project))
     safe_print(u"Reading PLC Logic from: " + src_folder)
     assert_path_exists(src_folder)
 
+    t_all = time.time()
     for device_obj in get_device_entrypoints(project):
         device_folder = ensure_unicode_path(os.path.join(src_folder, device_obj.get_name()))
         assert_path_exists(device_folder)
         import_application_from_device(device_obj, device_folder)
+    log_elapsed(u"PLC Logic import total", t_all)
+    clear_xml_peek_caches()
+    clear_device_tree_peek_caches()
 
 
 def import_from_files(project):
     load_dotenv_if_present()
+    clear_xml_peek_caches()
+    clear_device_tree_peek_caches()
     # Keep unicode paths end-to-end (Windows Python 2.7; never utf-8 bytes).
     src_folder = ensure_unicode_path(get_src_folder(project))
     safe_print(u"Reading from: " + src_folder)
     assert_path_exists(src_folder)
 
+    t_all = time.time()
     for device_obj in get_device_entrypoints(project):
         device_folder = ensure_unicode_path(os.path.join(src_folder, device_obj.get_name()))
         assert_path_exists(device_folder)
@@ -187,6 +202,13 @@ def import_from_files(project):
 
         communication = find_communication(device_obj)
         if communication is not None:
+            t0 = time.time()
             import_communication(communication, device_folder, device_obj)
+            log_elapsed(u"communication import " + device_obj.get_name(), t0)
 
+        t0 = time.time()
         import_device_tree_siblings(device_obj, device_folder, application)
+        log_elapsed(u"device-tree import " + device_obj.get_name(), t0)
+    log_elapsed(u"import total", t_all)
+    clear_xml_peek_caches()
+    clear_device_tree_peek_caches()

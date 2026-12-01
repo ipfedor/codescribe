@@ -4,13 +4,21 @@ from __future__ import print_function
 
 import gc
 import os
+import time
 
 import scriptengine  # type: ignore
 
 from communication_import_export import export_communication
-from device_tree_import_export import export_device_tree_siblings
+from device_tree_import_export import (
+    clear_device_tree_peek_caches,
+    export_device_tree_siblings,
+)
 from entrypoint import find_application, find_communication, get_device_entrypoints, get_src_folder
-from import_export import OBJECT_TYPE_TO_EXPORT_FUNCTION, write_native
+from import_export import (
+    OBJECT_TYPE_TO_EXPORT_FUNCTION,
+    clear_xml_peek_caches,
+    write_native,
+)
 from object_type import ObjectType, get_object_type
 from util import *
 
@@ -39,10 +47,13 @@ def export_child(child_obj, parent_obj, parent_folder_path):
 try:
     print_python_version()
     assert_project_open()
+    clear_xml_peek_caches()
+    clear_device_tree_peek_caches()
 
     src_folder = get_src_folder(scriptengine.projects.primary)
     staging_folder = begin_export_folder(src_folder)
     safe_print("Writing to: " + staging_folder)
+    t_all = time.time()
 
     for device_obj in get_device_entrypoints(scriptengine.projects.primary):
         device_name = device_obj.get_name()
@@ -55,18 +66,24 @@ try:
         application_folder = ensure_unicode_path(os.path.join(device_folder, "application"))
         os.mkdir(application_folder)
 
+        t0 = time.time()
         for child_obj in application.get_children():
             safe_print(u"  Exporting: " + child_obj.get_name())
             # No per-child gc.collect(): was slowing export; one collect at end is enough.
             export_child(child_obj, application, application_folder)
+        log_elapsed(u"application export " + device_name, t0)
 
         communication = find_communication(device_obj)
         if communication is not None:
+            t0 = time.time()
             export_communication(communication, device_folder)
+            log_elapsed(u"communication export " + device_name, t0)
 
+        t0 = time.time()
         device_tree_exported = export_device_tree_siblings(
             device_obj, device_folder, application, communication
         )
+        log_elapsed(u"device-tree export " + device_name, t0)
 
         if communication is None and not device_tree_exported:
             print(
@@ -76,11 +93,18 @@ try:
 
     # Дополнительная обработка XML (если подключён внешний конвертер).
     # Важно: запускать после того, как все XML уже записаны на диск.
+    t0 = time.time()
     finalize_export_folder(src_folder, staging_folder)
+    log_elapsed(u"finalize export folder", t0)
     # Single GC after all native exports (not after every object).
     gc.collect()
+    t0 = time.time()
     try_run_codesys_export_converter(src_folder, target_folder=src_folder)
+    log_elapsed(u"XML converter", t0)
     clear_active_export_staging()
+    clear_xml_peek_caches()
+    clear_device_tree_peek_caches()
+    log_elapsed(u"export total", t_all)
     safe_print("Export folder: " + src_folder)
 except ExportFolderLockedError:
     raise
