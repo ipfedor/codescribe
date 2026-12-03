@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 # REMEMBER: this is python 2.7
-import io
 import os
 import time
 
@@ -43,7 +42,7 @@ def detect_st_object_kind(full_path):
     Python 2.7 a second open of the same path raises Errno 32 (sharing violation).
     """
     full_path_bytes = ensure_unicode_path(full_path)
-    with io.open(full_path_bytes, "r", encoding="utf-8") as f:
+    with open_utf8(full_path_bytes, "r") as f:
         for word in first_word_of_line_iter(f):
             if word == u"TYPE":
                 return u"dut"
@@ -106,8 +105,11 @@ def import_directory_child(
 ):
     # Extra converter artifacts (sidecar ST for exported XML) must not be imported into CODESYS.
     # Example: `Something.xml.st`
+    # Ladder/FBD readable renderings (`Something.txt`, `Parent.Action.txt`) are
+    # export-only sidecars; native `.xml` is the only import source for them.
     try:
-        if child.lower().endswith(".xml.st"):
+        lower = child.lower()
+        if lower.endswith(".xml.st") or lower.endswith(".txt"):
             return
     except Exception:
         pass

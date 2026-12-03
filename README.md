@@ -39,6 +39,19 @@ The following items are exported:
 
 Items are exported in formatted structured text (`.st`) where possible, and in native CODESYS xml everywhere else.
 
+### Reading graphical POUs (LD / FBD)
+
+Ladder and Function Block Diagram POUs have no textual implementation, so they export as native xml. Alongside that xml, Export also writes a derived read-only `.txt` with the declaration and a diagram of each network (for git diffs / review). Import ignores `.txt`; the native xml remains the only import source. SFC and CFC are not rendered yet (xml only).
+
+To render an exported PLCopen file by hand (or ASCII / equivalent ST):
+
+```
+python tools/ladder/render.py --charset ascii MyPou.xml
+python tools/ladder/render.py --format st MyPou.xml
+```
+
+Visualisations export as `<name>.vis.xml` so they cannot collide with a same-named POU’s `.xml`.
+
 ## Project Templates
 
 The intention of CODESCRIBE is not to export a complete copy of the project, but to only export the implementation logic of the project, enabling collaboration via git and other source control methods. An empty, but configured, underlying project file should also be committed to the repo to manage any other configuration that CODESYS provides (e.g. project level configuration, device configuration). For example, `Example Project_template_v1.project`:

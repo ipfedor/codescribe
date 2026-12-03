@@ -13,11 +13,10 @@ Optional ``*`` glob per path segment.
 """
 from __future__ import print_function
 
-import io
 import os
 import shutil
 
-from util import ensure_unicode_path, safe_print, _to_unicode_path
+from util import ensure_unicode_path, open_utf8, safe_print, _to_unicode_path
 
 CODESCRIBE_IGNORE_NAME = u".codescribeignore"
 CODESCRIBE_SELECT_NAME = u".codescribeselect"
@@ -68,7 +67,7 @@ def _read_pattern_file(path):
         return []
     patterns = []
     try:
-        with io.open(path, u"r", encoding=u"utf-8") as f:
+        with open_utf8(path, "r") as f:
             for raw in f:
                 line = raw.strip()
                 if not line or line.startswith(u"#"):

@@ -1,13 +1,18 @@
 # -*- coding: utf-8 -*-
 # REMEMBER: this is python 2.7
+import codecs
 import errno
-import io
 import os
 import shutil
 import subprocess
 import sys
 import time
 import warnings
+
+try:
+    unicode  # noqa: F821 - builtin on Python 2
+except NameError:
+    unicode = str  # Python 3 (ladder tests / offline tools)
 
 warnings.filterwarnings(
     "ignore",
@@ -18,6 +23,15 @@ warnings.filterwarnings(
 import scriptengine  # type: ignore
 
 from object_type import get_object_type
+
+
+def open_utf8(path, mode="r"):
+    """UTF-8 text I/O safe on IronPython ScriptEngine (upstream issue #41).
+
+    io.open(..., encoding=...) can silently fall back to the ANSI code page on
+    IronPython 2.7; codecs.open is the reliable UTF-8 path for non-ASCII text.
+    """
+    return codecs.open(path, mode, encoding="utf-8")
 
 
 def print_python_version():
@@ -800,7 +814,7 @@ def _load_dotenv_file(path):
     if not os.path.isfile(path):
         return
     try:
-        with io.open(path, "r", encoding="utf-8") as f:
+        with open_utf8(path, "r") as f:
             for line in f:
                 _apply_dotenv_line(line.rstrip(u"\r\n"))
     except Exception:
@@ -848,7 +862,7 @@ def _read_converter_path_file(repo_root):
     if not os.path.isfile(path_file):
         return None
     try:
-        with io.open(path_file, "r", encoding="utf-8") as f:
+        with open_utf8(path_file, "r") as f:
             line = f.read().strip()
         if line and os.path.isfile(line):
             return ensure_unicode_path(line)
@@ -910,7 +924,7 @@ def _converter_diag_log_path(xml_root_folder):
 
 def _converter_diag_log(xml_root_folder, msg):
     try:
-        with io.open(_converter_diag_log_path(xml_root_folder), "a", encoding="utf-8") as f:
+        with open_utf8(_converter_diag_log_path(xml_root_folder), "a") as f:
             f.write(ensure_unicode_path(msg) + u"\n")
     except Exception:
         pass
@@ -1083,7 +1097,7 @@ def _write_converter_sidecar_path(path_value):
         path = base + ("" if i == 0 else "_%d" % i) + ".path"
         if os.path.exists(path):
             continue
-        with io.open(path, "w", encoding="utf-8") as f:
+        with open_utf8(path, "w") as f:
             f.write(path_value)
         return path
     raise IOError(errno.EEXIST, "No usable temporary filename found")
@@ -1288,7 +1302,7 @@ def _write_manual_converter_launcher(xml_root_folder, script_path, log_file_path
     """
     xml_root_folder = ensure_unicode_path(xml_root_folder)
     path_marker = os.path.join(xml_root_folder, u".codescribe_export_path.txt")
-    with io.open(path_marker, "w", encoding="utf-8") as f:
+    with open_utf8(path_marker, "w") as f:
         f.write(xml_root_folder)
 
     bat_path = os.path.join(xml_root_folder, u"RUN_XML_CONVERTER.cmd")
@@ -1317,7 +1331,7 @@ def _write_manual_converter_launcher(xml_root_folder, script_path, log_file_path
     else:
         lines.append(u"echo Converter script not found. Set converter.path in codescribe.")
     lines.extend([u"echo.", u"pause"])
-    with io.open(bat_path, "w", encoding="utf-8") as f:
+    with open_utf8(bat_path, "w") as f:
         f.write(u"\r\n".join(lines) + u"\r\n")
     return bat_path
 
@@ -1369,7 +1383,7 @@ def try_run_codesys_export_converter(xml_root_folder, target_folder=None):
         log_folder = convert_folder
     converter_output_log = _converter_output_log_path(log_folder)
     try:
-        with io.open(_converter_diag_log_path(log_folder), "w", encoding="utf-8") as f:
+        with open_utf8(_converter_diag_log_path(log_folder), "w") as f:
             f.write(u"codescribe XML converter log\n")
     except Exception:
         pass

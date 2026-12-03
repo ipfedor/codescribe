@@ -487,7 +487,7 @@ def _export_device_children_to_folder(device_node, node_folder):
             size = os.path.getsize(export_path_bytes)
             bit_heavy = xml_is_bit_heavy(export_path_bytes)
             if not bit_heavy:
-                with io.open(export_path_bytes, u"r", encoding=u"utf-8") as f:
+                with open_utf8(export_path_bytes, "r") as f:
                     map_count = count_io_variable_mappings(f.read())
         except (IOError, OSError):
             pass

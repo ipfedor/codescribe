@@ -15,6 +15,7 @@ from entrypoint import (
     get_device_entrypoints,
     get_src_folder,
 )
+import graphical_export
 from import_export import (
     clear_xml_peek_caches,
     export_application_child,
@@ -27,6 +28,7 @@ try:
     print_python_version()
     assert_project_open()
     clear_xml_peek_caches()
+    graphical_export.reset_stats()
 
     src_folder = get_src_folder(scriptengine.projects.primary)
     object_filter = load_active_filter(src_folder)
@@ -84,6 +86,9 @@ try:
     clear_xml_peek_caches()
     log_elapsed(u"PLC Logic export total", t_all)
     safe_print(u"PLC Logic export folder: " + src_folder)
+    rendering_summary = graphical_export.summary()
+    if rendering_summary is not None:
+        safe_print(rendering_summary)
 except ExportFolderLockedError:
     clear_active_filter()
     raise

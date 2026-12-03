@@ -11,6 +11,7 @@ import sys
 import scriptengine  # type: ignore
 
 from entrypoint import get_src_folder
+import graphical_export
 from import_export import OBJECT_TYPE_TO_EXPORT_FUNCTION, write_native
 from object_type import ObjectType, get_object_type
 from util import *
@@ -117,6 +118,7 @@ def export_folder(folder_obj, parent_folder_path):
 try:
     print_python_version()
     assert_project_open()
+    graphical_export.reset_stats()
 
     src_folder = ensure_unicode_path(get_src_folder(scriptengine.projects.primary))
     staging_folder = begin_export_folder(src_folder)
@@ -144,6 +146,9 @@ try:
     try_run_codesys_export_converter(src_folder, target_folder=src_folder)
     clear_active_export_staging()
     safe_print(u"Export folder: " + src_folder)
+    rendering_summary = graphical_export.summary()
+    if rendering_summary is not None:
+        safe_print(rendering_summary)
     safe_print("Done!")
 except ExportFolderLockedError:
     raise

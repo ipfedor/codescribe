@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 # REMEMBER: this is python 2.7
 import gc
-import io
 import os
 import re
 import shutil
 import tempfile
 import time
 
+from graphical_export import write_rendered_text
 from object_type import ObjectType, get_object_type
 from util import *
 
@@ -157,7 +157,7 @@ def xml_bit_heavy_reason(path_bytes):
         scanned = 0
         overlap = u""
         try:
-            with io.open(path_bytes, u"r", encoding=u"utf-8") as f:
+            with open_utf8(path_bytes, "r") as f:
                 while scanned < _XML_BIT_HEAVY_SCAN_BYTES:
                     chunk = f.read(65536)
                     if not chunk:
@@ -220,7 +220,7 @@ def skip_bit_heavy_native_import(path_bytes, live_name=None):
 
 def _timestamps_need_normalize(path_bytes, size):
     """True if any Timestamp value is not already 0 (stop at first hit)."""
-    with io.open(path_bytes, "r", encoding="utf-8") as src:
+    with open_utf8(path_bytes, "r") as src:
         if size > 512 * 1024:
             for line in src:
                 m = _TIMESTAMP_LINE_RE.match(line.rstrip(u"\r\n"))
@@ -253,8 +253,8 @@ def _normalize_export_timestamps_once(path_bytes):
         return
 
     tmp_path = path_bytes + u".codescribe_ts_tmp"
-    with io.open(path_bytes, "r", encoding="utf-8") as src:
-        with io.open(tmp_path, "w", encoding="utf-8") as dst:
+    with open_utf8(path_bytes, "r") as src:
+        with open_utf8(tmp_path, "w") as dst:
             if size > 512 * 1024:
                 for line in src:
                     m = _TIMESTAMP_LINE_RE.match(line.rstrip(u"\r\n"))
@@ -534,7 +534,7 @@ def write_native_preserving_io_maps(obj, path, recursive=False):
             previous = u""
             break
         try:
-            with io.open(prev_path, u"r", encoding=u"utf-8") as f:
+            with open_utf8(prev_path, "r") as f:
                 previous = f.read()
             break
         except (IOError, OSError):
@@ -551,7 +551,7 @@ def write_native_preserving_io_maps(obj, path, recursive=False):
         )
         return False
     try:
-        with io.open(path_bytes, u"r", encoding=u"utf-8") as f:
+        with open_utf8(path_bytes, "r") as f:
             new_text = f.read()
     except (IOError, OSError):
         return False
@@ -583,7 +583,7 @@ def write_native_preserving_io_maps(obj, path, recursive=False):
             + os.path.basename(path_bytes)
         )
     if text != new_text:
-        with io.open(path_bytes, u"w", encoding=u"utf-8") as f:
+        with open_utf8(path_bytes, "w") as f:
             f.write(text)
     return count_io_variable_mappings(text) > 0
 
@@ -669,12 +669,12 @@ def prepare_native_under_parent(path, parent_obj, host_obj=None):
         return import_path, temps
 
     try:
-        with io.open(original_path, u"r", encoding=u"utf-8") as f:
+        with open_utf8(original_path, "r") as f:
             src_text = f.read()
         prepared, n_stripped, n_filled = prepare_device_io_mapping_xml(src_text)
         if n_stripped or n_filled:
             fill_tmp = original_path + u".codescribe_iomap_fill.tmp"
-            with io.open(fill_tmp, u"w", encoding=u"utf-8") as f:
+            with open_utf8(fill_tmp, "w") as f:
                 f.write(prepared)
             temps.append(fill_tmp)
             work_path = fill_tmp
@@ -787,10 +787,12 @@ def export_pou(child_obj, parent_obj, parent_folder_path, export_child_fn):
     if child_obj.has_textual_implementation:
         file_path = os.path.join(parent_folder_path, child_obj.get_name() + u".st")
         file_path_bytes = ensure_unicode_path(file_path)
-        with io.open(file_path_bytes, "w", encoding='utf-8') as f:
+        with open_utf8(file_path_bytes, "w") as f:
             write_st(child_obj, f)
     else:
         export_native(child_obj, parent_obj, parent_folder_path, export_child_fn)
+        # Derived, review-only. The native xml above stays the import source.
+        write_rendered_text(child_obj, os.path.join(parent_folder_path, child_obj.get_name()))
 
     for c in child_obj.get_children():
         export_child_fn(c, child_obj, parent_folder_path)
@@ -803,7 +805,7 @@ def import_pou_st(child, dir_path, dir_parent_obj, import_dir_fn):
         pou_obj = dir_parent_obj.create_pou(filename)
     full_path = os.path.join(dir_path, child)
     full_path_bytes = ensure_unicode_path(full_path)
-    with io.open(full_path_bytes, "r", encoding='utf-8') as f:
+    with open_utf8(full_path_bytes, "r") as f:
         import_st(f, pou_obj)
 
 
@@ -823,7 +825,7 @@ def export_gvl(child_obj, parent_obj, parent_folder_path, export_child_fn):
     write_native(child_obj, os.path.join(parent_folder_path, child_obj.get_name() + u".gvl.xml"), recursive=False)
     file_path = os.path.join(parent_folder_path, child_obj.get_name() + u".gvl.st")
     file_path_bytes = ensure_unicode_path(file_path)
-    with io.open(file_path_bytes, "w", encoding='utf-8') as f:
+    with open_utf8(file_path_bytes, "w") as f:
         write_st_decl_only(child_obj, f)
 
 
@@ -873,7 +875,7 @@ def import_gvl(child, dir_path, dir_parent_obj, import_dir_fn):
 
     full_path = os.path.join(dir_path, child)
     full_path_bytes = ensure_unicode_path(full_path)
-    with io.open(full_path_bytes, "r", encoding='utf-8') as f:
+    with open_utf8(full_path_bytes, "r") as f:
         import_st_decl_only(f, imported_obj)
 
 
@@ -938,7 +940,7 @@ def import_native(child, dir_path, dir_parent_obj, import_dir_fn, application_ob
 def export_dut(child_obj, parent_obj, parent_folder_path, export_child_fn):
     file_path = os.path.join(parent_folder_path, child_obj.get_name() + u".st")
     file_path_bytes = ensure_unicode_path(file_path)
-    with io.open(file_path_bytes, "w", encoding='utf-8') as f:
+    with open_utf8(file_path_bytes, "w") as f:
         f.write(child_obj.textual_declaration.text)
 
 
@@ -949,7 +951,7 @@ def import_dut(child, dir_path, dir_parent_obj, import_dir_fn):
         dut_obj = dir_parent_obj.create_dut(filename)
     full_path = os.path.join(dir_path, child)
     full_path_bytes = ensure_unicode_path(full_path)
-    with io.open(full_path_bytes, "r", encoding='utf-8') as f:
+    with open_utf8(full_path_bytes, "r") as f:
         content = f.read()
         dut_obj.textual_declaration.replace(content.strip() + u"\n")
 
@@ -958,14 +960,14 @@ def export_method(child_obj, parent_obj, parent_folder_path, export_child_fn):
     if child_obj.has_textual_implementation:
         file_path = os.path.join(parent_folder_path, parent_obj.get_name() + u"." + child_obj.get_name() + u".st")
         file_path_bytes = ensure_unicode_path(file_path)
-        with io.open(file_path_bytes, "w", encoding='utf-8') as f:
+        with open_utf8(file_path_bytes, "w") as f:
             write_st(child_obj, f)
     else:
-        write_native(
-            child_obj,
-            os.path.join(parent_folder_path, parent_obj.get_name() + u"." + child_obj.get_name() + u".xml"),
-            recursive=False,
-        )
+        base = os.path.join(parent_folder_path, parent_obj.get_name() + u"." + child_obj.get_name())
+        write_native(child_obj, base + u".xml", recursive=False)
+        # member_name: PLCopen wraps a sub-POU in its parent; without the name
+        # the rendering would draw the parent's networks under this file.
+        write_rendered_text(child_obj, base, member_name=child_obj.get_name())
 
 
 def import_method_st(child, dir_path, dir_parent_obj, import_dir_fn):
@@ -989,7 +991,7 @@ def import_method_st(child, dir_path, dir_parent_obj, import_dir_fn):
             break
     if method_obj is None:
         method_obj = parent_obj.create_method(method_name)
-    with io.open(full_path_bytes, "r", encoding='utf-8') as f:
+    with open_utf8(full_path_bytes, "r") as f:
         import_st(f, method_obj)
 
 
@@ -999,6 +1001,14 @@ def export_sub_pou(child_obj, parent_obj, parent_folder_path, export_child_fn):
         os.path.join(parent_folder_path, parent_obj.get_name() + u"." + child_obj.get_name() + u".xml"),
         recursive=True,
     )
+
+
+def export_action_or_transition(child_obj, parent_obj, parent_folder_path, export_child_fn):
+    """Native xml (local recursive layout) plus optional LD/FBD .txt sidecar."""
+    base = os.path.join(parent_folder_path, parent_obj.get_name() + u"." + child_obj.get_name())
+    write_native(child_obj, base + u".xml", recursive=True)
+    if not child_obj.has_textual_implementation:
+        write_rendered_text(child_obj, base, member_name=child_obj.get_name())
 
 
 def import_sub_pou(child, dir_path, dir_parent_obj, import_dir_fn):
@@ -1027,8 +1037,8 @@ OBJECT_TYPE_TO_EXPORT_FUNCTION = {
     ObjectType.METHOD: export_method,
     ObjectType.METHOD_NORET: export_method,
     ObjectType.PROPERTY: export_sub_pou,
-    ObjectType.ACTION: export_sub_pou,
-    ObjectType.TRANSITION: export_sub_pou,
+    ObjectType.ACTION: export_action_or_transition,
+    ObjectType.TRANSITION: export_action_or_transition,
 }
 
 
@@ -1139,7 +1149,7 @@ def _normalize_object_guid(guid):
 def _read_export_head(full_path, size=8192):
     path_bytes = ensure_unicode_path(full_path)
     try:
-        with io.open(path_bytes, "r", encoding="utf-8") as f:
+        with open_utf8(path_bytes, "r") as f:
             return f.read(size)
     except (IOError, OSError):
         return u""
@@ -1398,8 +1408,8 @@ def _rewrite_native_device_import_guids_stream(
     changed = False
     parent_done = False
     parent_sv_done = False
-    with io.open(src_bytes, u"r", encoding=u"utf-8") as src:
-        with io.open(dest_bytes, u"w", encoding=u"utf-8") as dst:
+    with open_utf8(src_bytes, "r") as src:
+        with open_utf8(dest_bytes, "w") as dst:
             for line in src:
                 out = line
                 if live_parent and (not parent_done):
@@ -1480,7 +1490,7 @@ def _rewrite_native_device_import_guids(
                 + os.path.basename(src_bytes)
             )
         return changed
-    with io.open(src_bytes, "r", encoding="utf-8") as f:
+    with open_utf8(src_bytes, "r") as f:
         text = f.read()
 
     def _sub_first(pattern, repl, s):
@@ -1507,7 +1517,7 @@ def _rewrite_native_device_import_guids(
         )
     if new_text == text:
         return False
-    with io.open(dest_bytes, "w", encoding="utf-8") as f:
+    with open_utf8(dest_bytes, "w") as f:
         f.write(new_text)
     return True
 
@@ -1579,6 +1589,12 @@ def remove_object_for_import_child(child, dir_path, dir_parent_obj, application_
         _remove_named_child(dir_parent_obj, child, (ObjectType.FOLDER,))
         return
 
+    # Ladder/FBD `.txt` renderings and any other non-source files must not
+    # remove project objects. The sub-POU branch below used to run on
+    # `Parent.Child.txt` before this check and could delete the member.
+    if ext not in (u".xml", u".st"):
+        return
+
     if filename.endswith(u".gvl"):
         if ext != u".st":
             return
@@ -1632,9 +1648,6 @@ def remove_object_for_import_child(child, dir_path, dir_parent_obj, application_
             safe_print(u"Removing " + parent_name + u"." + member_name)
             sub.remove()
             return
-        return
-
-    if ext not in (u".xml", u".st"):
         return
 
     if application_obj is None:
