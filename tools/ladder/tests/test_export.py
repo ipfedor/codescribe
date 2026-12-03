@@ -176,6 +176,29 @@ try:
     check_equal("reset clears the counts", graphical_export.STATS["rendered"], 0)
     check_equal("nothing to report after a reset", graphical_export.summary(), None)
 
+    # --- opt-out via CODESCRIBE_SKIP_LADDER_TXT -----------------------------
+    skip_base = os.path.join(workspace, "SKIP_TXT")
+    skip_pou = FakePou("SKIP_TXT", os.path.join(FIXTURES, "LDTesting.xml"))
+    previous_skip = os.environ.get("CODESCRIBE_SKIP_LADDER_TXT")
+    os.environ["CODESCRIBE_SKIP_LADDER_TXT"] = "1"
+    try:
+        check(
+            "CODESCRIBE_SKIP_LADDER_TXT skips rendering",
+            graphical_export.write_rendered_text(skip_pou, skip_base) is False,
+        )
+        check("no .txt when skip is set", not os.path.exists(skip_base + ".txt"))
+        check_equal("skip does not call export_xml", skip_pou.export_calls, [])
+        check(
+            "summary names the env skip",
+            "CODESCRIBE_SKIP_LADDER_TXT" in (graphical_export.summary() or ""),
+        )
+    finally:
+        if previous_skip is None:
+            os.environ.pop("CODESCRIBE_SKIP_LADDER_TXT", None)
+        else:
+            os.environ["CODESCRIBE_SKIP_LADDER_TXT"] = previous_skip
+    graphical_export.reset_stats()
+
     graphical_export.STATS["rendered"] = 1
     graphical_export.STATS["verbatim_declarations"] = 1
     graphical_export.STATS["fallback_declarations"] = 1

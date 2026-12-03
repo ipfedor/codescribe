@@ -43,6 +43,8 @@ Items are exported in formatted structured text (`.st`) where possible, and in n
 
 Ladder and Function Block Diagram POUs have no textual implementation, so they export as native xml. Alongside that xml, Export also writes a derived read-only `.txt` with the declaration and a diagram of each network (for git diffs / review). Import ignores `.txt`; the native xml remains the only import source. SFC and CFC are not rendered yet (xml only).
 
+To skip `.txt` generation (faster export; no PLCopen re-export / diagram work): set `CODESCRIBE_SKIP_LADDER_TXT=1` in `.env` or the process environment. Default is on. Existing `.txt` files are not deleted.
+
 To render an exported PLCopen file by hand (or ASCII / equivalent ST):
 
 ```

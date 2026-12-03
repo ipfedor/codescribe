@@ -15,6 +15,10 @@ stays the only thing Import From Files reads, so the round trip is unaffected
 and editing the ".txt" achieves nothing. import_from_files skips ".txt"
 up front (and only dispatches on ".xml" / ".st"), so sidecars are ignored.
 
+Rendering is on by default. Set CODESCRIBE_SKIP_LADDER_TXT=1 (or true/yes)
+to skip the PLCopen export + diagram work and write no .txt sidecars.
+Existing .txt files on disk are left alone.
+
 The rendering goes through PLCopen xml rather than the native format, because
 PLCopen has a published schema for graphical bodies while the native format
 does not.
@@ -74,6 +78,15 @@ def reset_stats():
     del SKIPPED_POUS[:]
 
 
+def skip_ladder_txt():
+    """True when LD/FBD .txt sidecars should not be written (default: write them)."""
+    return os.environ.get("CODESCRIBE_SKIP_LADDER_TXT", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
 def summary():
     """One line describing what rendering cost, or None if it did nothing.
 
@@ -82,6 +95,8 @@ def summary():
     and "rendering" as a single figure does not say whether that is the XML
     parser or the layout.
     """
+    if skip_ladder_txt():
+        return "Skipped LD/FBD .txt sidecars (CODESCRIBE_SKIP_LADDER_TXT)"
     if not STATS["rendered"] and not STATS["skipped"]:
         return None
     total = STATS["export_xml_seconds"] + STATS["parse_seconds"] + STATS["draw_seconds"]
@@ -316,6 +331,8 @@ def write_rendered_text(obj, base_path, member_name=None):
     or an antivirus scan holding the temp file open must degrade to a warning
     exactly like a parse failure does.
     """
+    if skip_ladder_txt():
+        return False
     # Staged outside the export folder: exports are written to a staging
     # directory that gets swapped into place wholesale, and a temp file left
     # behind by a failed cleanup would be swapped in along with it.
