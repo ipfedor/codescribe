@@ -69,6 +69,17 @@ The Application branch (POUs, GVLs, etc.) is still exported only from `Device/ap
 
 Use **Export To Files** / **Import From Files** for a full sync including fieldbus devices.
 
+### Selecting / ignoring Application blocks
+
+CODESYS ScriptEngine cannot read the Devices/POUs tree selection, so filters are file-based. Put them in the export root (`<project_name>/` next to the `.project`) or beside the `.project`:
+
+- `.codescribeignore` — one name or `Folder/Name` per line (`#` comments); skipped on **export and import**. Optional `*` wildcards.
+- `.codescribeselect` — if present and non-empty, **only** these blocks are synced; ignore still excludes matches. Final set = (all if no select else select) minus ignore.
+
+Examples to copy/rename: [`.codescribeignore.example`](.codescribeignore.example), [`.codescribeselect.example`](.codescribeselect.example) (repo root → place as `.codescribeignore` / `.codescribeselect` in the export root).
+
+With an active filter, export **merges** into the existing Application folder (does not wipe skipped objects), and import does not remove skipped project objects as orphans. Full **Export/Import To Files** then syncs Application only (devices/communication are left alone while the filter is active).
+
 **To disable fieldbus export for a project**, add a folder named `_NO_EXPORT` as a direct child of the PLC device (same name as used under `Communication` for the legacy path).
 
 **Legacy `Communication`-only disable:** `_NO_EXPORT` directly under `Communication` still skips the IFM communication export only.

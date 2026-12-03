@@ -1031,6 +1031,58 @@ OBJECT_TYPE_TO_EXPORT_FUNCTION = {
     ObjectType.TRANSITION: export_sub_pou,
 }
 
+
+def export_application_child(child_obj, parent_obj, parent_folder_path, rel_path=u""):
+    """
+    Export one Application-tree object, honouring ``.codescribeselect`` /
+    ``.codescribeignore`` via ``codescribe_filter.get_active_filter()``.
+    """
+    from codescribe_filter import get_active_filter, join_rel_path
+
+    name = child_obj.get_name()
+    if isinstance(name, str) and not isinstance(name, unicode):
+        name = fix_encoding(name)
+    rel = join_rel_path(rel_path, name)
+    filt = get_active_filter()
+    child_obj_type = get_object_type(child_obj)
+
+    def continue_child(c, p, folder):
+        export_application_child(c, p, folder, rel)
+
+    if child_obj_type == ObjectType.FOLDER:
+        if not filt.should_visit_folder(name, rel):
+            return
+        child_folder = ensure_unicode_path(os.path.join(parent_folder_path, name))
+        if not os.path.isdir(child_folder):
+            os.mkdir(child_folder)
+        for c in child_obj.get_children():
+            export_application_child(c, child_obj, child_folder, rel)
+        try:
+            if not os.listdir(child_folder):
+                os.rmdir(child_folder)
+        except (OSError, IOError):
+            pass
+        return
+
+    if not filt.allows(name, rel):
+        return
+
+    export_fn = OBJECT_TYPE_TO_EXPORT_FUNCTION.get(child_obj_type)
+    if export_fn is not None:
+        export_fn(child_obj, parent_obj, parent_folder_path, continue_child)
+        return
+
+    if child_obj_type == ObjectType.UNKNOWN:
+        try:
+            export_path = os.path.join(parent_folder_path, name + u".xml")
+            write_native(child_obj, export_path, recursive=False)
+        except Exception:
+            pass
+
+    for c in child_obj.get_children():
+        export_application_child(c, child_obj, parent_folder_path, rel)
+
+
 SUB_POU_MEMBER_TYPES = (
     ObjectType.METHOD,
     ObjectType.METHOD_NORET,
@@ -1644,17 +1696,25 @@ def remove_orphan_sub_pou_members(parent_obj, dir_path):
             sub.remove()
 
 
-def remove_orphans_in_parent(parent_obj, dir_path):
+def remove_orphans_in_parent(parent_obj, dir_path, rel_path=u""):
     """Remove application objects with no matching file on disk (after full import)."""
+    from codescribe_filter import get_active_filter, join_rel_path
+
     dir_path_bytes = ensure_unicode_path(dir_path)
     if not os.path.isdir(dir_path_bytes):
         return
 
+    filt = get_active_filter()
     expected = collect_application_import_object_names(dir_path)
     remove_orphan_sub_pou_members(parent_obj, dir_path)
     for obj in list(parent_obj.get_children()):
         name = obj.get_name()
         obj_type = get_object_type(obj)
+        obj_rel = join_rel_path(rel_path, name)
+
+        # Skipped by ignore/select: leave the live project object alone.
+        if filt.is_active() and not filt.allows(name, obj_rel):
+            continue
 
         if name in expected:
             if obj_type == ObjectType.FOLDER:
@@ -1663,7 +1723,7 @@ def remove_orphans_in_parent(parent_obj, dir_path):
                     parent_obj.find(name), ObjectType.FOLDER
                 )
                 if child_folder is not None:
-                    remove_orphans_in_parent(child_folder, subdir)
+                    remove_orphans_in_parent(child_folder, subdir, obj_rel)
             continue
 
         if is_template_managed_application_object(obj):

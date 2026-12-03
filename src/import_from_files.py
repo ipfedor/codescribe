@@ -4,6 +4,13 @@ import io
 import os
 import time
 
+from codescribe_filter import (
+    clear_active_filter,
+    get_active_filter,
+    join_rel_path,
+    load_active_filter,
+    object_name_from_import_child,
+)
 from communication_import_export import import_communication
 from device_tree_import_export import (
     clear_device_tree_peek_caches,
@@ -45,13 +52,19 @@ def detect_st_object_kind(full_path):
     return None
 
 
-def import_directory(dir_path, dir_parent_obj, application_obj=None):
+def import_directory(dir_path, dir_parent_obj, application_obj=None, rel_path=u""):
     dir_path = ensure_unicode_path(dir_path)
     if application_obj is None:
         application_obj = dir_parent_obj
 
-    def import_dir_fn(dp, dpo, app_obj=None):
-        import_directory(dp, dpo, app_obj or application_obj)
+    def import_dir_fn(dp, dpo, app_obj=None, child_rel=None):
+        # import_folder calls import_dir_fn(os.path.join(dir_path, child), folder_obj, ...)
+        # Infer nested rel from the folder basename when child_rel is not passed.
+        next_rel = child_rel
+        if next_rel is None:
+            folder_name = os.path.basename(ensure_unicode_path(dp))
+            next_rel = join_rel_path(rel_path, folder_name)
+        import_directory(dp, dpo, app_obj or application_obj, next_rel)
 
     children = sorted(os.listdir(dir_path), key=lambda x: x.count("."))
     pending_guids = collect_pending_native_import_guids(dir_path, children)
@@ -64,17 +77,32 @@ def import_directory(dir_path, dir_parent_obj, application_obj=None):
             deferred.append(child)
             continue
         import_directory_child(
-            child, dir_path, dir_parent_obj, import_dir_fn, application_obj
+            child,
+            dir_path,
+            dir_parent_obj,
+            import_dir_fn,
+            application_obj,
+            rel_path,
         )
     for child in deferred:
         safe_print(u"Deferred import: " + child)
         import_directory_child(
-            child, dir_path, dir_parent_obj, import_dir_fn, application_obj
+            child,
+            dir_path,
+            dir_parent_obj,
+            import_dir_fn,
+            application_obj,
+            rel_path,
         )
 
 
 def import_directory_child(
-    child, dir_path, dir_parent_obj, import_dir_fn=None, application_obj=None
+    child,
+    dir_path,
+    dir_parent_obj,
+    import_dir_fn=None,
+    application_obj=None,
+    rel_path=u"",
 ):
     # Extra converter artifacts (sidecar ST for exported XML) must not be imported into CODESYS.
     # Example: `Something.xml.st`
@@ -92,6 +120,22 @@ def import_directory_child(
 
     dir_path = ensure_unicode_path(dir_path)
     full_path = ensure_unicode_path(os.path.join(dir_path, child))
+    filt = get_active_filter()
+    obj_name = object_name_from_import_child(child)
+    obj_rel = join_rel_path(rel_path, obj_name)
+    if filt.is_active():
+        if os.path.isdir(full_path):
+            if not filt.should_visit_folder(obj_name, obj_rel):
+                safe_print(u"Skipping import (filter): " + child)
+                return
+            # Do not remove+recreate the folder: siblings outside the filter must stay.
+            folder_obj = ensure_folder(dir_parent_obj, child)
+            import_directory(full_path, folder_obj, application_obj, obj_rel)
+            return
+        if not filt.allows(obj_name, obj_rel):
+            safe_print(u"Skipping import (filter): " + child)
+            return
+
     if should_skip_application_import_file(child, full_path):
         safe_print(u"Skipping import (template object): " + child)
         return
@@ -173,15 +217,21 @@ def import_plc_logic_from_files(project):
     src_folder = ensure_unicode_path(get_src_folder(project))
     safe_print(u"Reading PLC Logic from: " + src_folder)
     assert_path_exists(src_folder)
+    load_active_filter(src_folder)
 
-    t_all = time.time()
-    for device_obj in get_device_entrypoints(project):
-        device_folder = ensure_unicode_path(os.path.join(src_folder, device_obj.get_name()))
-        assert_path_exists(device_folder)
-        import_application_from_device(device_obj, device_folder)
-    log_elapsed(u"PLC Logic import total", t_all)
-    clear_xml_peek_caches()
-    clear_device_tree_peek_caches()
+    try:
+        t_all = time.time()
+        for device_obj in get_device_entrypoints(project):
+            device_folder = ensure_unicode_path(
+                os.path.join(src_folder, device_obj.get_name())
+            )
+            assert_path_exists(device_folder)
+            import_application_from_device(device_obj, device_folder)
+        log_elapsed(u"PLC Logic import total", t_all)
+    finally:
+        clear_active_filter()
+        clear_xml_peek_caches()
+        clear_device_tree_peek_caches()
 
 
 def import_from_files(project):
@@ -192,23 +242,36 @@ def import_from_files(project):
     src_folder = ensure_unicode_path(get_src_folder(project))
     safe_print(u"Reading from: " + src_folder)
     assert_path_exists(src_folder)
+    object_filter = load_active_filter(src_folder)
 
-    t_all = time.time()
-    for device_obj in get_device_entrypoints(project):
-        device_folder = ensure_unicode_path(os.path.join(src_folder, device_obj.get_name()))
-        assert_path_exists(device_folder)
+    try:
+        t_all = time.time()
+        for device_obj in get_device_entrypoints(project):
+            device_folder = ensure_unicode_path(
+                os.path.join(src_folder, device_obj.get_name())
+            )
+            assert_path_exists(device_folder)
 
-        application = import_application_from_device(device_obj, device_folder)
+            application = import_application_from_device(device_obj, device_folder)
 
-        communication = find_communication(device_obj)
-        if communication is not None:
+            if object_filter.is_active():
+                safe_print(
+                    u"  Skipping devices/communication import "
+                    u"(object filter active — Application only)"
+                )
+                continue
+
+            communication = find_communication(device_obj)
+            if communication is not None:
+                t0 = time.time()
+                import_communication(communication, device_folder, device_obj)
+                log_elapsed(u"communication import " + device_obj.get_name(), t0)
+
             t0 = time.time()
-            import_communication(communication, device_folder, device_obj)
-            log_elapsed(u"communication import " + device_obj.get_name(), t0)
-
-        t0 = time.time()
-        import_device_tree_siblings(device_obj, device_folder, application)
-        log_elapsed(u"device-tree import " + device_obj.get_name(), t0)
-    log_elapsed(u"import total", t_all)
-    clear_xml_peek_caches()
-    clear_device_tree_peek_caches()
+            import_device_tree_siblings(device_obj, device_folder, application)
+            log_elapsed(u"device-tree import " + device_obj.get_name(), t0)
+        log_elapsed(u"import total", t_all)
+    finally:
+        clear_active_filter()
+        clear_xml_peek_caches()
+        clear_device_tree_peek_caches()

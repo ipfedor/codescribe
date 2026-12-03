@@ -3,6 +3,13 @@
 import io
 import os
 
+from codescribe_filter import (
+    clear_active_filter,
+    get_active_filter,
+    join_rel_path,
+    load_active_filter,
+    object_name_from_import_child,
+)
 from entrypoint import find_application, get_device_entrypoints, get_src_folder
 from git_import import import_git_base_ref, list_git_changed_under
 from import_export import *
@@ -146,6 +153,10 @@ def import_directory_filtered(
     dir_path = ensure_unicode_path(dir_path)
     application_folder = ensure_unicode_path(application_folder)
     changed_set = _expand_changed_relpaths(application_folder, changed_relpaths)
+    filt = get_active_filter()
+    parent_rel = _normalize_relpath(os.path.relpath(dir_path, application_folder))
+    if parent_rel == u".":
+        parent_rel = u""
 
     def import_dir_fn(dp, dpo, app_obj=None):
         import_directory_filtered(
@@ -157,9 +168,13 @@ def import_directory_filtered(
     for child in children:
         full_path = ensure_unicode_path(os.path.join(dir_path, child))
         child_rel = _normalize_relpath(os.path.relpath(full_path, application_folder))
+        obj_name = object_name_from_import_child(child)
+        obj_rel = join_rel_path(parent_rel, obj_name)
 
         if os.path.isdir(full_path):
             if not _prefix_has_changes(child_rel, changed_set):
+                continue
+            if filt.is_active() and not filt.should_visit_folder(obj_name, obj_rel):
                 continue
             folder_obj = ensure_folder(dir_parent_obj, child)
             import_directory_filtered(
@@ -168,6 +183,8 @@ def import_directory_filtered(
             continue
 
         if child_rel not in changed_set:
+            continue
+        if filt.is_active() and not filt.allows(obj_name, obj_rel):
             continue
         to_import.append(child)
 
@@ -181,12 +198,22 @@ def import_directory_filtered(
             deferred.append(child)
             continue
         import_directory_child(
-            child, dir_path, dir_parent_obj, import_dir_fn, application_obj
+            child,
+            dir_path,
+            dir_parent_obj,
+            import_dir_fn,
+            application_obj,
+            parent_rel,
         )
     for child in deferred:
         safe_print(u"Deferred import: " + child)
         import_directory_child(
-            child, dir_path, dir_parent_obj, import_dir_fn, application_obj
+            child,
+            dir_path,
+            dir_parent_obj,
+            import_dir_fn,
+            application_obj,
+            parent_rel,
         )
 
 
@@ -202,54 +229,78 @@ def import_changed_from_files(project):
         u"(not devices/ or communication/). Use Import From Files for modules."
     )
     assert_path_exists(src_folder)
+    load_active_filter(src_folder)
 
-    any_changes = False
+    try:
+        any_changes = False
+        filt = get_active_filter()
 
-    for device_obj in get_device_entrypoints(project):
-        device_folder = ensure_unicode_path(os.path.join(src_folder, device_obj.get_name()))
-        if not os.path.isdir(device_folder):
-            continue
+        for device_obj in get_device_entrypoints(project):
+            device_folder = ensure_unicode_path(
+                os.path.join(src_folder, device_obj.get_name())
+            )
+            if not os.path.isdir(device_folder):
+                continue
 
-        application = find_application(device_obj)
-        application_folder = ensure_unicode_path(os.path.join(device_folder, "application"))
-        if not os.path.isdir(application_folder):
-            continue
+            application = find_application(device_obj)
+            application_folder = ensure_unicode_path(
+                os.path.join(device_folder, "application")
+            )
+            if not os.path.isdir(application_folder):
+                continue
 
-        try:
-            changed, deleted = list_git_changed_under(application_folder, base_ref)
-        except ValueError as e:
-            raise ValueError(
-                unicode(e)
-                + u"\nIncremental import requires a git repository. "
-                u"Use Import From Files for a full import."
+            try:
+                changed, deleted = list_git_changed_under(application_folder, base_ref)
+            except ValueError as e:
+                raise ValueError(
+                    unicode(e)
+                    + u"\nIncremental import requires a git repository. "
+                    u"Use Import From Files for a full import."
+                )
+
+            if not changed and not deleted:
+                safe_print(u"No git changes under " + application_folder)
+                continue
+
+            any_changes = True
+            safe_print(
+                u"Changed files (" + unicode(len(changed)) + u"): " + application_folder
+            )
+            for rel in changed:
+                safe_print(u"  + " + rel)
+            if deleted:
+                safe_print(u"Deleted files (" + unicode(len(deleted)) + u"):")
+                for rel in deleted:
+                    safe_print(u"  - " + rel)
+
+            for rel in deleted:
+                rel_os = rel.replace("/", os.sep)
+                full_path = ensure_unicode_path(
+                    os.path.join(application_folder, rel_os)
+                )
+                child = os.path.basename(rel_os)
+                if should_skip_application_import_file(child, full_path):
+                    safe_print(u"Skipping orphan removal (template object): " + rel)
+                    continue
+                parsed = _parse_application_relpath(rel)
+                if filt.is_active() and parsed.get("scope") == "top":
+                    obj_rel = join_rel_path(
+                        parsed.get("parent_path", u""), parsed.get("name", u"")
+                    )
+                    if not filt.allows(parsed.get("name", u""), obj_rel):
+                        safe_print(u"Skipping orphan removal (filter): " + rel)
+                        continue
+                remove_object_for_relpath(application, parsed)
+
+            import_directory_filtered(
+                application_folder,
+                application,
+                application_folder,
+                application,
+                changed,
             )
 
-        if not changed and not deleted:
-            safe_print(u"No git changes under " + application_folder)
-            continue
-
-        any_changes = True
-        safe_print(u"Changed files (" + unicode(len(changed)) + u"): " + application_folder)
-        for rel in changed:
-            safe_print(u"  + " + rel)
-        if deleted:
-            safe_print(u"Deleted files (" + unicode(len(deleted)) + u"):")
-            for rel in deleted:
-                safe_print(u"  - " + rel)
-
-        for rel in deleted:
-            rel_os = rel.replace("/", os.sep)
-            full_path = ensure_unicode_path(os.path.join(application_folder, rel_os))
-            child = os.path.basename(rel_os)
-            if should_skip_application_import_file(child, full_path):
-                safe_print(u"Skipping orphan removal (template object): " + rel)
-                continue
-            parsed = _parse_application_relpath(rel)
-            remove_object_for_relpath(application, parsed)
-
-        import_directory_filtered(
-            application_folder, application, application_folder, application, changed
-        )
-
-    if not any_changes:
-        safe_print(u"No changed application files to import.")
+        if not any_changes:
+            safe_print(u"No changed application files to import.")
+    finally:
+        clear_active_filter()

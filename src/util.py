@@ -677,6 +677,63 @@ def finalize_export_folder(target_folder, staging_folder):
         pass
 
 
+def finalize_export_folder_merge(target_folder, staging_folder):
+    """
+    Copy staging into the live export folder without deleting untouched files.
+
+    Used when .codescribeselect / .codescribeignore limits the Application tree
+    so a full folder replace would wipe objects that were intentionally skipped.
+    """
+    target = ensure_unicode_path(target_folder)
+    staging = ensure_unicode_path(staging_folder)
+    if not os.path.isdir(staging):
+        raise ValueError(u"Staging export folder does not exist: " + staging)
+    if not os.path.isdir(target):
+        os.makedirs(target)
+    safe_print(u"Merging filtered export into: " + target)
+    _sync_tree_overwrite(staging, target)
+    _rename_aside_existing_dir(staging, EXPORT_DISCARD_PREFIX)
+    return target
+
+
+def finalize_export_named_subfolders_merge(target_folder, staging_folder, subfolder_name):
+    """
+    Merge only ``<device>/<subfolder_name>/`` from staging into the live export.
+
+    Leaves siblings and skipped Application objects on disk untouched.
+    """
+    target = ensure_unicode_path(target_folder)
+    staging = ensure_unicode_path(staging_folder)
+    subfolder_name = _to_unicode_path(subfolder_name)
+    if not os.path.isdir(staging):
+        raise ValueError(u"Staging export folder does not exist: " + staging)
+    if not os.path.isdir(target):
+        os.makedirs(target)
+
+    merged = []
+    for device_name in os.listdir(staging):
+        staging_device = ensure_unicode_path(os.path.join(staging, device_name))
+        if not os.path.isdir(staging_device):
+            continue
+        staging_sub = ensure_unicode_path(os.path.join(staging_device, subfolder_name))
+        if not os.path.isdir(staging_sub):
+            continue
+        live_sub = ensure_unicode_path(
+            os.path.join(target, device_name, subfolder_name)
+        )
+        live_parent = os.path.dirname(live_sub)
+        if live_parent and (not os.path.isdir(live_parent)):
+            os.makedirs(live_parent)
+        if not os.path.isdir(live_sub):
+            os.makedirs(live_sub)
+        safe_print(u"Merging filtered PLC Logic into: " + live_sub)
+        _sync_tree_overwrite(staging_sub, live_sub)
+        merged.append(live_sub)
+
+    _rename_aside_existing_dir(staging, EXPORT_DISCARD_PREFIX)
+    return merged
+
+
 def _codescribe_repo_roots():
     """
     Корни репозитория codescribe. realpath нужен, когда CODESYS запускает скрипт

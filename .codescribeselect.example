@@ -1,0 +1,16 @@
+# Пример / Example: copy to the export root (next to Device/ or beside .project)
+# as `.codescribeselect` (rename — drop `.example`).
+# If present and non-empty, ONLY these blocks are synced; `.codescribeignore`
+# still excludes matches. Final set = select minus ignore.
+
+# Main program
+PLC_PRG
+
+# Folder (includes children under Application)
+Equipment
+
+# Specific path
+Equipment/PumpMain
+
+# Basename wildcard
+GVL_*

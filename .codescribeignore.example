@@ -1,0 +1,14 @@
+# Пример / Example: copy to the export root (next to Device/ or beside .project)
+# as `.codescribeignore` (rename — drop `.example`).
+# One name or Folder/Name per line; `#` comments; optional `*` wildcards.
+# Skipped on export and import.
+
+# POU by basename
+*_TEST
+
+# Folder / path under Application
+LegacyLib
+Equipment/Pump*
+
+# Exact object name
+Visu_Unused
